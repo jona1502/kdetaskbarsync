@@ -149,10 +149,10 @@ impl ViewModel {
     pub fn view(&self, now: SystemTime) -> ViewState {
         let (master_label, rows) = match &self.report {
             Some(report) => (
-                format!(
-                    "Master: Panel {} · Screen {}",
-                    report.master.panel, report.master.screen
-                ),
+                match &report.master {
+                    Some(m) => format!("Master: Panel {} · Screen {}", m.panel, m.screen),
+                    None => "Master: –".to_string(),
+                },
                 rows(report),
             ),
             None => ("Master: –".to_string(), Vec::new()),

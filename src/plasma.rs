@@ -6,6 +6,8 @@ use std::fmt;
 use serde::Deserialize;
 use zbus::blocking::Connection;
 
+use crate::config::{Canon, Config};
+
 const SERVICE: &str = "org.kde.plasmashell";
 const PATH: &str = "/PlasmaShell";
 const INTERFACE: &str = "org.kde.PlasmaShell";
@@ -136,6 +138,14 @@ pub struct Master {
     pub candidates: u32,
 }
 
+/// The panel whose config the other panels follow: the first panel on screen 0 that has a
+/// watched widget. `None` in [`Report`] if there is no such panel.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Primary {
+    pub panel: u32,
+    pub screen: i32,
+}
+
 /// One entry of `results`: a widget type on a panel.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -166,6 +176,15 @@ pub struct WidgetResult {
     /// Script exception text for `error`.
     #[serde(default)]
     pub error: Option<String>,
+    /// Typed `[General]` config as read at the end of the run (absent for `missing`/`error`).
+    #[serde(default)]
+    pub config: Option<Config>,
+    /// Canonical comparison form of `config`, computed by the script.
+    #[serde(default)]
+    pub canon: Option<Canon>,
+    /// Fingerprint of `canon`; what a later compare-and-swap write expects.
+    #[serde(default)]
+    pub fp: Option<String>,
 }
 
 /// A panel the script did not look at.
@@ -182,7 +201,11 @@ pub struct Report {
     pub mode: Mode,
     /// plasmashell version.
     pub plasma: String,
-    pub master: Master,
+    /// Legacy reference panel; `None` if there is no panel on screen 0.
+    pub master: Option<Master>,
+    /// First screen-0 panel with a watched widget; `None` if there is none.
+    #[serde(default)]
+    pub primary: Option<Primary>,
     #[serde(default)]
     pub results: Vec<WidgetResult>,
     #[serde(default)]
@@ -269,7 +292,7 @@ impl Report {
                     rows.push(PanelRow {
                         panel: w.panel,
                         screen: w.screen,
-                        is_master: w.panel == self.master.panel,
+                        is_master: self.master.as_ref().is_some_and(|m| m.panel == w.panel),
                         taskbar: None,
                         tray: None,
                     });
@@ -328,6 +351,11 @@ impl Plasma {
             .deserialize()
             .map_err(PlasmaError::Connection)?;
         let report = Report::parse(&output)?;
+        if report.master.is_none() {
+            // Until the planner handles a missing primary itself, this stays the "not ready yet"
+            // error the script used to throw.
+            return Err(PlasmaError::Script("no panel on screen 0 (primary)".into()));
+        }
         Ok(report)
     }
 }
@@ -353,12 +381,75 @@ mod tests {
     const LIVE: &str = include_str!("../tests/fixtures/status_live.json");
     const MIXED: &str = include_str!("../tests/fixtures/sync_mixed.json");
     const MINIMAL: &str = include_str!("../tests/fixtures/status_minimal.json");
+    /// Output of `scripts/status.sh` from a live session (script v2: config, canon, fp, primary).
+    const LIVE_V2: &str = include_str!("../tests/fixtures/status_v2_live.json");
+    /// Output of `scripts/mock_eval.js` on `mock_scenario.json`: covers launcher normalisation.
+    const SYNTHETIC_V2: &str = include_str!("../tests/fixtures/status_v2_synthetic.json");
 
     fn find<'a>(r: &'a Report, panel: u32, ty: &str) -> &'a WidgetResult {
         r.results
             .iter()
             .find(|w| w.panel == panel && w.widget_type.ends_with(ty))
             .expect("result present in fixture")
+    }
+
+    /// The Rust canonicalisation must reproduce what the script computed for every widget.
+    fn assert_canon_parity(json: &str) -> usize {
+        let r = Report::parse(json).expect("v2 fixture parses");
+        let mut checked = 0;
+        for w in &r.results {
+            let (Some(config), Some(canon), Some(fp)) = (&w.config, &w.canon, &w.fp) else {
+                assert!(w.config.is_none() && w.canon.is_none() && w.fp.is_none());
+                continue;
+            };
+            assert_eq!(
+                &config.canon(),
+                canon,
+                "canon of panel {} {}",
+                w.panel,
+                w.widget_type
+            );
+            assert_eq!(
+                &config.canon().fp(),
+                fp,
+                "fp of panel {} {}",
+                w.panel,
+                w.widget_type
+            );
+            checked += 1;
+        }
+        checked
+    }
+
+    #[test]
+    fn canon_and_fp_match_the_script_on_live_output() {
+        assert!(assert_canon_parity(LIVE_V2) >= 3);
+        let r = Report::parse(LIVE_V2).expect("parses");
+        assert_eq!(
+            r.primary.as_ref().map(|p| (p.panel, p.screen)),
+            Some((179, 0))
+        );
+    }
+
+    #[test]
+    fn canon_and_fp_match_the_script_on_synthetic_output() {
+        assert_eq!(assert_canon_parity(SYNTHETIC_V2), 5);
+        let r = Report::parse(SYNTHETIC_V2).expect("parses");
+        // Panel 20 spells its launchers differently (file://, prefix order, no iconData) but equals panel 10
+        let fp = |panel: u32, ty: &str| find(&r, panel, ty).fp.clone();
+        assert_ne!(fp(10, "icontasks"), None);
+        assert_eq!(fp(10, "icontasks"), fp(20, "icontasks"));
+        assert_ne!(fp(10, "icontasks"), fp(30, "icontasks"));
+        assert!(find(&r, 30, "systemtray").fp.is_none());
+    }
+
+    #[test]
+    fn no_screen_zero_panel_parses_with_null_master_and_primary() {
+        let json =
+            r#"{"mode":"status","plasma":"6.8.4","master":null,"primary":null,"results":[]}"#;
+        let r = Report::parse(json).expect("parses");
+        assert!(r.master.is_none() && r.primary.is_none());
+        assert!(r.panel_rows().is_empty());
     }
 
     #[test]
@@ -372,7 +463,7 @@ mod tests {
     fn parses_live_status_output() {
         let r = Report::parse(LIVE).expect("live fixture parses");
         assert_eq!(r.mode, Mode::Status);
-        assert_eq!(r.master.panel, 179);
+        assert_eq!(r.master.as_ref().map(|m| m.panel), Some(179));
         assert_eq!(r.results.len(), 6);
         assert_eq!(find(&r, 179, "icontasks").status, Status::Master);
         assert_eq!(find(&r, 104, "icontasks").status, Status::InSync);
@@ -385,7 +476,7 @@ mod tests {
     fn parses_every_status_and_optional_field() {
         let r = Report::parse(MIXED).expect("mixed fixture parses");
         assert_eq!(r.mode, Mode::Sync);
-        assert_eq!(r.master.candidates, 2);
+        assert_eq!(r.master.as_ref().map(|m| m.candidates), Some(2));
 
         let reorder = find(&r, 104, "icontasks");
         assert_eq!(reorder.status, Status::Differs);
@@ -542,7 +633,7 @@ mod tests {
             .status()
             .expect("status against plasmashell");
         assert_eq!(report.mode, Mode::Status);
-        assert_eq!(report.master.screen, 0);
+        assert_eq!(report.master.as_ref().map(|m| m.screen), Some(0));
         assert!(!report.panel_rows().is_empty());
         eprintln!("{report:#?}");
     }
