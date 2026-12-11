@@ -7,8 +7,10 @@
 
 mod app;
 mod autostart;
+mod fsutil;
 mod instance;
 mod plasma;
+mod snapshot;
 mod state;
 mod tray;
 mod tray_app;
