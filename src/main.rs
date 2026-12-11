@@ -8,6 +8,9 @@ mod app;
 // Not wired up yet: the "start with Plasma" switch comes with the UI (Phase 3).
 #[allow(dead_code)]
 mod autostart;
+// Not wired up yet.
+#[allow(dead_code)]
+mod instance;
 mod plasma;
 mod state;
 mod watcher;
