@@ -56,18 +56,7 @@ impl State {
 
     /// Save to `path` atomically (temp file in the same dir, then rename).
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        let result = fs::write(&tmp, format!("auto_sync={}\n", self.auto_sync))
-            .and_then(|()| fs::rename(&tmp, path));
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result
+        crate::fsutil::write_atomic(path, format!("auto_sync={}\n", self.auto_sync).as_bytes())
     }
 
     fn parse(text: &str) -> State {

@@ -7,6 +7,7 @@
 
 mod app;
 mod autostart;
+mod fsutil;
 mod instance;
 mod plasma;
 mod state;
