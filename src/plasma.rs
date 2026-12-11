@@ -170,3 +170,96 @@ impl Report {
         Ok(serde_json::from_str(json.trim())?)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIVE: &str = include_str!("../tests/fixtures/status_live.json");
+    const MIXED: &str = include_str!("../tests/fixtures/sync_mixed.json");
+    const MINIMAL: &str = include_str!("../tests/fixtures/status_minimal.json");
+
+    fn find<'a>(r: &'a Report, panel: u32, ty: &str) -> &'a WidgetResult {
+        r.results
+            .iter()
+            .find(|w| w.panel == panel && w.widget_type.ends_with(ty))
+            .expect("result present in fixture")
+    }
+
+    #[test]
+    fn parses_live_status_output() {
+        let r = Report::parse(LIVE).expect("live fixture parses");
+        assert_eq!(r.mode, Mode::Status);
+        assert_eq!(r.master.panel, 179);
+        assert_eq!(r.results.len(), 6);
+        assert_eq!(find(&r, 179, "icontasks").status, Status::Master);
+        assert_eq!(find(&r, 104, "icontasks").status, Status::InSync);
+        let missing = find(&r, 104, "systemtray");
+        assert_eq!(missing.status, Status::Missing);
+        assert_eq!(missing.widget, None);
+    }
+
+    #[test]
+    fn parses_every_status_and_optional_field() {
+        let r = Report::parse(MIXED).expect("mixed fixture parses");
+        assert_eq!(r.mode, Mode::Sync);
+        assert_eq!(r.master.candidates, 2);
+
+        let reorder = find(&r, 104, "icontasks");
+        assert_eq!(reorder.status, Status::Differs);
+        assert_eq!(reorder.changed_keys, ["launchers", "maxStripes"]);
+        assert_eq!(reorder.diff_keys.as_deref().map(<[_]>::len), Some(2));
+        assert_eq!(reorder.verified_in_sync, Some(true));
+        assert_eq!(
+            reorder.reorder_only_keys.as_deref(),
+            Some(&["launchers".to_string()][..])
+        );
+
+        let tray = find(&r, 104, "systemtray");
+        assert_eq!(tray.verified_in_sync, Some(false));
+        assert_eq!(
+            tray.unresolved_keys.as_deref(),
+            Some(&["iconSpacing".to_string()][..])
+        );
+
+        assert_eq!(find(&r, 79, "systemtray").status, Status::Missing);
+        let err = find(&r, 90, "icontasks");
+        assert_eq!(err.status, Status::Error);
+        assert!(
+            err.error
+                .as_deref()
+                .is_some_and(|e| e.contains("TypeError"))
+        );
+
+        assert_eq!(r.skipped.len(), 2);
+        assert_eq!(r.skipped[0].screen, -1);
+        assert_eq!(r.errors.len(), 1);
+    }
+
+    #[test]
+    fn absent_optional_fields_default() {
+        let r = Report::parse(MINIMAL).expect("minimal fixture parses");
+        let w = &r.results[0];
+        assert!(w.changed_keys.is_empty());
+        assert!(w.diff_keys.is_none() && w.verified_in_sync.is_none());
+        assert!(w.reorder_only_keys.is_none() && w.unresolved_keys.is_none());
+        assert!(w.error.is_none());
+        assert!(r.skipped.is_empty() && r.errors.is_empty());
+    }
+
+    #[test]
+    fn tolerates_trailing_newline() {
+        assert!(Report::parse(&format!("{MINIMAL}\n")).is_ok());
+    }
+
+    #[test]
+    fn rejects_garbage_and_unknown_status() {
+        assert!(matches!(
+            Report::parse("not json"),
+            Err(PlasmaError::Parse(_))
+        ));
+        assert!(matches!(Report::parse(""), Err(PlasmaError::Parse(_))));
+        let bad = MINIMAL.replace("in_sync", "weird");
+        assert!(matches!(Report::parse(&bad), Err(PlasmaError::Parse(_))));
+    }
+}
