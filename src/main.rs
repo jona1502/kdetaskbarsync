@@ -16,6 +16,9 @@ mod watcher;
 mod tray;
 #[allow(dead_code)]
 mod ui;
+// Not wired up yet, see the tray app.
+#[allow(dead_code)]
+mod view;
 
 use std::process::ExitCode;
 use std::sync::mpsc;
