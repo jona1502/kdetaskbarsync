@@ -17,7 +17,6 @@ use crate::planner::{self, Action, Input, Plan, Reason, SETTLE, Source, TypePlan
 use crate::plasma::{Plasma, PlasmaApi, PlasmaError, Report, ScriptInput, Status};
 use crate::snapshot::{LoadStatus, Snapshot};
 use crate::state::{SourceMode, State};
-use crate::view::FLIP_FLOP_PREFIX;
 use crate::watcher;
 
 /// Input of the worker.
@@ -63,6 +62,10 @@ pub enum AppEvent {
     /// (panel, screen) the last synced change came from; `None` if unknown.
     LastSource(Option<(u32, i32)>),
 }
+
+/// Start of the error text emitted when the worker stops syncing a widget type whose source
+/// keeps alternating between panels. The view keeps such an error visible while panels differ.
+pub const FLIP_FLOP_PREFIX: &str = "Sync schwingt";
 
 /// Waiting times of the worker. Tests shrink them to milliseconds.
 #[derive(Debug, Clone)]

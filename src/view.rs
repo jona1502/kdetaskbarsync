@@ -5,14 +5,10 @@
 
 use std::time::{Duration, SystemTime};
 
-use crate::app::AppEvent;
+use crate::app::{AppEvent, FLIP_FLOP_PREFIX};
 use crate::plasma::{Report, Status, WidgetResult};
 use crate::state::SourceMode;
 use crate::ui::{CellState, RowView, ViewState};
-
-/// Start of the error text the worker emits when it stops syncing a widget type that
-/// keeps changing its source.
-pub const FLIP_FLOP_PREFIX: &str = "Sync schwingt";
 
 /// Shown while plasmashell is not reachable (or nothing was read yet).
 pub const WAITING: &str = "Warte auf plasmashell…";
