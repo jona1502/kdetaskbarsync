@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::plasma::{Plasma, PlasmaApi, PlasmaError, Report, ScriptInput};
-use crate::state::State;
+use crate::state::{SourceMode, State};
 use crate::watcher;
 
 /// Input of the worker.
@@ -23,6 +23,8 @@ pub enum Msg {
     SyncNow,
     /// Turn auto-sync on or off (persisted).
     SetAutoSync(bool),
+    /// Choose whether any monitor or only the primary one is the source (persisted).
+    SetSourceMode(SourceMode),
     /// Stop the worker.
     Shutdown,
 }
@@ -48,6 +50,8 @@ pub enum AppEvent {
     Error(String),
     /// Auto-sync is now on/off (also sent once at start with the stored value).
     AutoSync(bool),
+    /// The source mode (also sent once at start with the stored value).
+    SourceMode(SourceMode),
 }
 
 /// Waiting times of the worker. Tests shrink them to milliseconds.
@@ -206,6 +210,7 @@ where
     /// Runs until `Shutdown` arrives or every sender is dropped.
     fn run(mut self) {
         (self.emit)(AppEvent::AutoSync(self.state.auto_sync));
+        (self.emit)(AppEvent::SourceMode(self.state.source_mode));
         let auto = self.state.auto_sync;
         if let Err(Stop::Shutdown) = self.check(auto) {
             return;
@@ -248,6 +253,18 @@ where
                 }
                 (self.emit)(AppEvent::AutoSync(on));
                 if on { self.check(true) } else { Ok(()) }
+            }
+            Msg::SetSourceMode(mode) => {
+                if self.state.source_mode != mode {
+                    self.state.source_mode = mode;
+                    if let Err(e) = (self.save)(&self.state) {
+                        let text = format!("could not save state: {e}");
+                        eprintln!("kdetaskbarsync: {text}");
+                        (self.emit)(AppEvent::Error(text));
+                    }
+                }
+                (self.emit)(AppEvent::SourceMode(mode));
+                Ok(())
             }
             Msg::Shutdown => Err(Stop::Shutdown),
         }
@@ -787,6 +804,32 @@ mod tests {
                 .last()
                 .is_some_and(|(r, _)| r.is_all_in_sync())
         );
+    }
+
+    #[test]
+    fn set_source_mode_persists_and_echoes() {
+        let sim = Fake::default();
+        let out = run(
+            &sim,
+            true,
+            &[
+                Msg::SetSourceMode(SourceMode::Primary),
+                Msg::SetSourceMode(SourceMode::Primary),
+            ],
+        );
+        let modes: Vec<_> = out
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                AppEvent::SourceMode(m) => Some(*m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            modes,
+            [SourceMode::Any, SourceMode::Primary, SourceMode::Primary]
+        );
+        assert_eq!(out.saved.len(), 1, "unchanged value is not saved again");
     }
 
     #[test]

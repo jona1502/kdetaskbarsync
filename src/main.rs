@@ -215,6 +215,7 @@ fn describe(event: &AppEvent) -> String {
         }
         AppEvent::Error(text) => format!("error: {text}"),
         AppEvent::AutoSync(on) => format!("auto-sync: {}", if *on { "on" } else { "off" }),
+        AppEvent::SourceMode(mode) => format!("source mode: {mode:?}"),
     }
 }
 

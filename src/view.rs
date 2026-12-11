@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::app::AppEvent;
 use crate::plasma::{Report, Status, WidgetResult};
+use crate::state::SourceMode;
 use crate::ui::{CellState, RowView, ViewState};
 
 /// Shown while plasmashell is not reachable (or nothing was read yet).
@@ -87,6 +88,7 @@ pub struct ViewModel {
     autostart_error: Option<String>,
     auto_sync: bool,
     autostart: bool,
+    source_mode: SourceMode,
 }
 
 impl ViewModel {
@@ -116,6 +118,7 @@ impl ViewModel {
             }
             AppEvent::Error(text) => self.error = Some(text),
             AppEvent::AutoSync(on) => self.auto_sync = on,
+            AppEvent::SourceMode(mode) => self.source_mode = mode,
         }
     }
 
