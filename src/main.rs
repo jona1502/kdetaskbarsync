@@ -43,7 +43,7 @@ const EXIT_ERROR: u8 = 2;
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(110);
 
 const HELP: &str = "\
-kdetaskbarsync - keeps the taskbar and system tray of all Plasma panels in sync with the panel on screen 0
+kdetaskbarsync - keeps the taskbar and system tray of all Plasma panels in sync (a change on any panel is copied to the others)
 
 USAGE:
     kdetaskbarsync             start the tray app (tray icon, window, auto-sync)
