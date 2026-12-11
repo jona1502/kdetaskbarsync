@@ -163,3 +163,96 @@ impl ConfigWatcher {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::process;
+    use std::sync::mpsc::Receiver;
+
+    const DEBOUNCE: Duration = Duration::from_millis(150);
+    const WAIT: Duration = Duration::from_millis(1500);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let dir = env::temp_dir().join(format!("kdetaskbarsync-{tag}-{}", process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn start(dir: &TestDir) -> (WatcherHandle, Receiver<Event>, PathBuf) {
+        let path = dir.0.join(CONFIG_FILE_NAME);
+        let (tx, rx) = mpsc::channel();
+        let handle = ConfigWatcher::new(&path)
+            .expect("watcher")
+            .spawn(DEBOUNCE, tx)
+            .expect("spawn");
+        (handle, rx, path)
+    }
+
+    fn atomic_replace(path: &Path, content: &str) {
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, content).expect("write tmp");
+        fs::rename(&tmp, path).expect("rename");
+    }
+
+    #[test]
+    fn burst_of_atomic_replaces_emits_one_event() {
+        let dir = TestDir::new("burst");
+        let (handle, rx, path) = start(&dir);
+        fs::write(&path, "a").expect("write");
+        for i in 0..5 {
+            atomic_replace(&path, &format!("v{i}"));
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(rx.recv_timeout(WAIT), Ok(Event::ConfigChanged));
+        assert!(rx.recv_timeout(DEBOUNCE * 3).is_err(), "expected one event");
+        handle.stop();
+    }
+
+    #[test]
+    fn separate_changes_emit_separate_events() {
+        let dir = TestDir::new("separate");
+        let (handle, rx, path) = start(&dir);
+        atomic_replace(&path, "one");
+        assert_eq!(rx.recv_timeout(WAIT), Ok(Event::ConfigChanged));
+        atomic_replace(&path, "two");
+        assert_eq!(rx.recv_timeout(WAIT), Ok(Event::ConfigChanged));
+        handle.stop();
+    }
+
+    #[test]
+    fn other_file_names_are_ignored() {
+        let dir = TestDir::new("other");
+        let (handle, rx, _) = start(&dir);
+        fs::write(dir.0.join("unrelated"), "x").expect("write");
+        atomic_replace(&dir.0.join("other-rc"), "y");
+        assert!(rx.recv_timeout(DEBOUNCE * 3).is_err());
+        handle.stop();
+    }
+
+    #[test]
+    fn stop_joins_threads() {
+        let dir = TestDir::new("stop");
+        let (handle, _rx, _) = start(&dir);
+        handle.stop();
+    }
+
+    #[test]
+    fn default_path_ends_with_config_file_name() {
+        if let Ok(p) = default_config_path() {
+            assert!(p.ends_with(CONFIG_FILE_NAME));
+        }
+    }
+}
