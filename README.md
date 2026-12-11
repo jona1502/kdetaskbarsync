@@ -23,7 +23,7 @@ kdetaskbarsync --version
 ## Voraussetzungen
 
 - KDE Plasma 6 (getestet mit 6.8.4)
-- Wayland oder X11
+- Wayland-Session (das Fenster nutzt nur das Wayland-Backend von Slint)
 - Rust stable zum Bauen
 
 ## Installation
