@@ -124,7 +124,7 @@ fn desktop_entry(exe: &Path) -> String {
          Name=KDE Taskbar Sync\n\
          Comment=Hält Taskleiste und System-Tray auf allen Monitoren synchron\n\
          Exec={exec}\n\
-         Icon=emblem-synchronizing\n\
+         Icon=kdetaskbarsync\n\
          Terminal=false\n\
          Categories=Utility;\n\
          X-GNOME-Autostart-enabled=true\n\
@@ -152,6 +152,7 @@ mod tests {
         assert!(a.is_enabled());
         let content = fs::read_to_string(a.path()).unwrap();
         assert!(content.contains("\nExec=/usr/bin/kdetaskbarsync\n"));
+        assert!(content.contains("\nIcon=kdetaskbarsync\n"));
         assert!(content.contains("X-KDE-autostart-phase=2"));
         a.disable().unwrap();
         assert!(!a.is_enabled());
