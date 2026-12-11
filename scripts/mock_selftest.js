@@ -37,7 +37,7 @@ let s = run(scenario(), MODE("sync") + "\n" + D);
 assert.deepStrictEqual(find(s.result, 20, ICON).changedKeys, []);
 assert.deepStrictEqual(s.store[21].launchers, scenario().panels[1].widgets[0].config.launchers, "equivalent spelling untouched");
 assert.strictEqual(find(s.result, 20, TRAY).verifiedInSync, true);
-assert.deepStrictEqual(find(s.result, 30, ICON).changedKeys.sort(), ["launchers", "maxStripes", "sortingStrategy"]);
+assert.deepStrictEqual(find(s.result, 30, ICON).changedKeys.sort(), ["launchers", "maxStripes"], "sortingStrategy 1 is the default, panel 30 lacking it is no difference");
 assert.deepStrictEqual(s.store[31].launchers, scenario().panels[0].widgets[0].config.launchers, "raw baseline strings are written");
 assert.strictEqual(find(s.result, 30, ICON).verifiedInSync, true);
 
@@ -93,7 +93,9 @@ assert.ok(!p.writes.some(x => x.id === 21), "an untargeted reorder is not applie
 const keep = JSON.parse(JSON.stringify(re));
 keep.panels[1].widgets[0].config.showOnlyMinimized = "true";
 p = run(keep, MODE("sync") + "\n" + D);
-assert.deepStrictEqual(p.writes.filter(x => x.id === 21 && x.key === "showOnlyMinimized").map(x => x.value), [false, true]);
+const flips = p.writes.filter(x => x.id === 21 && x.key === "showOnlyMinimized").map(x => x.value);
+assert.deepStrictEqual(flips.slice(0, 2), [false, true], "flip, then restore the user's value");
+assert.strictEqual(p.store[21].showOnlyMinimized, "false", "the baseline lacks the key (default), so the target is written back to it afterwards");
 // a non-reorder change (other entries) is a plain write, no flip; the same holds for the legacy path
 p = run(scenario(), MODE("sync") + "\n" + D);
 assert.deepStrictEqual(p.writes.filter(x => x.id === 31 && x.key === "launchers").length, 1);
@@ -109,6 +111,41 @@ p = run(re, MODE("status") + "\n" + D);
 assert.strictEqual(p.writes.length, 0, "status writes nothing");
 assert.ok(!find(p.result, 20, ICON).reorderOnlyKeys);
 assert.throws(() => run(re, MODE("prepare_reorder") + "\n" + D), /MODE must be/);
+
+// known defaults: an explicit default equals a missing key (both directions, both paths), a non-default is written back
+// panel 20 with extra keys; its launchers are made raw-identical to the primary's so the legacy diff only sees the keys
+const withKeys = cfg => { const sc = scenario(); Object.assign(sc.panels[1].widgets[0].config, { launchers: sc.panels[0].widgets[0].config.launchers }, cfg); return sc; };
+const dflt = { showOnlyMinimized: "false", separateLaunchers: "true", sortingStrategy: "1" };
+for (const pre of [MODE("status") + "\n" + D, MODE("status")]) {
+    r = run(withKeys(dflt), pre).result;
+    assert.strictEqual(find(r, 20, ICON).status, "in_sync", "explicit defaults on the target: " + pre);
+    assert.strictEqual(find(r, 20, ICON).fp, find(r, 10, ICON).fp);
+}
+// and the other way round: the baseline carries the default, the target lacks the key
+const baseDefault = scenario();
+baseDefault.panels[0].widgets[0].config.showOnlyMinimized = "false";
+baseDefault.panels[1].widgets[0].config.launchers = baseDefault.panels[0].widgets[0].config.launchers;
+delete baseDefault.panels[1].widgets[0].config.sortingStrategy;
+baseDefault.panels[0].widgets[0].config.sortingStrategy = "1";
+r = run(baseDefault, MODE("status")).result;
+assert.strictEqual(find(r, 20, ICON).status, "in_sync");
+// a non-default scalar on the target is written back to the default, other keys are never treated as defaults
+for (const pre of [MODE("sync") + "\n" + D, MODE("sync")]) {
+    const odd = withKeys({ showOnlyMinimized: "true", separateLaunchers: "false", sortingStrategy: "0" });
+    s = run(odd, pre);
+    assert.deepStrictEqual(find(s.result, 20, ICON).changedKeys, ["separateLaunchers", "showOnlyMinimized", "sortingStrategy"], pre);
+    assert.deepStrictEqual([s.store[21].showOnlyMinimized, s.store[21].separateLaunchers, s.store[21].sortingStrategy], ["false", "true", "1"]);
+    assert.strictEqual(find(s.result, 20, ICON).verifiedInSync, true);
+}
+r = run(withKeys({ maxStripes: "1", somethingElse: "false" }), MODE("status") + "\n" + D).result;
+assert.strictEqual(find(r, 20, ICON).status, "differs", "only the known keys count as defaults");
+// a live reorder leaves showOnlyMinimized=false behind; that must not look like a difference afterwards
+s = run(re, MODE("sync") + "\n" + D);
+assert.strictEqual(s.store[21].showOnlyMinimized, false);
+const after = scenario();
+after.panels[1].widgets[0].config = s.store[21];
+r = run(after, MODE("status") + "\n" + D).result;
+assert.strictEqual(find(r, 20, ICON).status, "in_sync");
 
 // legacy callers: no DESIRED, no changes in behaviour
 r = run(scenario(), MODE("status")).result;

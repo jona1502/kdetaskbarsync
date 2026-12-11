@@ -31,6 +31,10 @@
     // List keys whose elements are launcher URLs; they are normalised for comparison (never for writing).
     var LAUNCHER_LISTS = ["launchers", "groupingLauncherUrlBlacklist"];
 
+    // Taskmanager scalars whose default equals "key missing" (matching main.xml / what icontasks forces): a target that carries the
+    // default explicitly is not different from a baseline that lacks the key. The live reorder also leaves showOnlyMinimized behind.
+    var DEFAULTS = { showOnlyMinimized: "false", separateLaunchers: "true", sortingStrategy: "1" };
+
     function copyList(v) { var r = []; if (v === null || v === undefined) return r; for (var i = 0; i < v.length; i++) r.push(String(v[i])); return r; }
     function inArr(a, x) { return a.indexOf(x) >= 0; }
 
@@ -74,10 +78,17 @@
         if (f) body = "applications:" + f[1];
         return prefix + body;
     }
+    // True if the entry holds exactly the known default of its key (a scalar or a one-element list).
+    function isDefault(k, e) {
+        if (!hasOwn(DEFAULTS, k)) return false;
+        var a = e.list ? copyList(e.v) : [String(e.v)];
+        return a.length === 1 && a[0] === DEFAULTS[k];
+    }
     // Canonical value of one entry as an array of strings (empty array == empty/missing).
     // A scalar and a one-element list are equal; set-lists are sorted; ordered lists keep their order.
     function canonValue(k, e) {
         var a;
+        if (isDefault(k, e)) return [];
         if (e.list) a = copyList(e.v);
         else a = (e.v === "" || e.v === null || e.v === undefined) ? [] : [String(e.v)];
         if (inArr(LAUNCHER_LISTS, k)) for (var i = 0; i < a.length; i++) a[i] = normLauncher(a[i]);
@@ -120,6 +131,8 @@
         var names = Object.keys(all).sort();
         for (i = 0; i < names.length; i++) {
             var k = names[i], me = m.vals[k], te = t.vals[k];
+            if (me && isDefault(k, me)) me = undefined;   // a known default equals a missing key
+            if (te && isDefault(k, te)) te = undefined;
             if (me) {
                 var tcmp = te;
                 if (!te) tcmp = { list: me.list, set: me.set, v: me.list ? [] : "" };   // missing target == empty
@@ -136,6 +149,7 @@
             } else if (te && !isEmpty(te)) {
                 // master lacks the key, target has a non-empty value
                 if (te.list) out.push({ key: k, action: "write", list: true, value: [] });
+                else if (hasOwn(DEFAULTS, k)) out.push({ key: k, action: "write", list: false, value: DEFAULTS[k] });   // back to the default
                 else if (WRITE_EMPTY_FOR_MISSING_SCALARS) out.push({ key: k, action: "write", list: false, value: "" });
                 else out.push({ key: k, action: "unresolved", list: false, value: "" });
             }
@@ -158,6 +172,7 @@
                 var ro = me.list && !me.set && mc.length === tc.length && JSON.stringify(mc.slice().sort()) === JSON.stringify(tc.slice().sort());
                 out.push({ key: k, action: "write", list: me.list, value: me.list ? copyList(me.v) : String(me.v), reorderOnly: ro });
             } else if (te.list) out.push({ key: k, action: "write", list: true, value: [] });   // baseline lacks the key, target has a list
+            else if (hasOwn(DEFAULTS, k)) out.push({ key: k, action: "write", list: false, value: DEFAULTS[k] });   // back to the default
             else out.push({ key: k, action: "unresolved", list: false, value: "" });            // scalars cannot be deleted
         }
         return out;
