@@ -1,0 +1,23 @@
+# Changelog
+
+Alle wichtigen Änderungen an diesem Projekt. Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/).
+
+## [0.1.0] – 2026-12-11
+
+### Hinzugefügt
+
+- Sync von angepinnten Programmen und Taskleisten-Einstellungen sowie System-Tray zwischen allen Panels.
+- Jeder Monitor als Quelle („letzte Änderung gewinnt“), optional nur Hauptmonitor.
+- Echtzeit-Erkennung (Polling + inotify) und Live-Umsortieren der Launcher.
+- Konfliktauflösung mit Hinweis im Fenster, Schutz gegen Hin-und-Her-Sync.
+- Tray-Icon mit Pause-Zustand und Slint-Fenster (Jetzt syncen, Automatisch syncen, Mit Plasma starten).
+- Autostart.
+- CLI: `--status`, `--sync`, `--headless`.
+- Einzelinstanz über D-Bus.
+- PKGBUILD (Arch) und .desktop-Datei.
+
+### Bekannte Einschränkungen
+
+- Nur Plasma 6 unter Wayland getestet.
+- System-Tray-Sync auf Nebenmonitoren noch nicht live getestet.
+- Eine Änderung innerhalb von ca. 3 s nach einem Sync am selben Panel kann als Echo zurückgesetzt werden.
