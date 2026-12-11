@@ -6,9 +6,6 @@
 //! payload is kept as an opaque `serde_json::Value` so this module does not
 //! depend on the typed config model.
 
-// Not wired into the app yet; remove once the sync logic uses it.
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -178,10 +175,12 @@ impl Snapshot {
         );
     }
 
+    #[cfg(test)]
     pub fn remove_type(&mut self, widget_type: &str) -> Option<TypeEntry> {
         self.types.remove(widget_type)
     }
 
+    #[cfg(test)]
     pub fn is_member(&self, widget_type: &str, widget_id: u32) -> bool {
         self.type_entry(widget_type)
             .is_some_and(|e| e.members.contains(&widget_id))

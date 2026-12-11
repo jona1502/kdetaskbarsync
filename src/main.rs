@@ -7,14 +7,10 @@
 
 mod app;
 mod autostart;
-#[cfg_attr(not(test), allow(dead_code))]
-// canon/fp are for the planner (next step) and the parity tests
 mod config;
 mod fsutil;
 mod icons;
 mod instance;
-#[cfg_attr(not(test), allow(dead_code))]
-// pure planner, wired into the sync loop in a later step
 mod planner;
 mod plasma;
 mod snapshot;

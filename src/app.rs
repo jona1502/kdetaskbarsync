@@ -4,13 +4,16 @@
 //! The UI and the tray never call Plasma themselves. They send messages into the worker's
 //! channel and render the events they get back, so everything here works without a GUI.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::plasma::{Plasma, PlasmaApi, PlasmaError, Report, ScriptInput};
+use crate::config::{Config, Desired};
+use crate::planner::{self, Action, Input, Plan, Reason, SETTLE, Source, TypePlan};
+use crate::plasma::{Plasma, PlasmaApi, PlasmaError, Report, ScriptInput, Status};
+use crate::snapshot::{LoadStatus, Snapshot};
 use crate::state::{SourceMode, State};
 use crate::watcher;
 
@@ -53,10 +56,8 @@ pub enum AppEvent {
     /// The source mode (also sent once at start with the stored value).
     SourceMode(SourceMode),
     /// Hint about changes that were overridden by a sync (e.g. a conflict); `None` clears it.
-    #[allow(dead_code)] // sent by the worker in the next commit
     Notice(Option<String>),
     /// (panel, screen) the last synced change came from; `None` if unknown.
-    #[allow(dead_code)] // sent by the worker in the next commit
     LastSource(Option<(u32, i32)>),
 }
 
@@ -78,6 +79,13 @@ impl Default for Timing {
 /// Automatic syncs in a row that did not make the status clean before we stop trying.
 /// Protects against a write that never converges (every write triggers a new config event).
 const MAX_STUCK_SYNCS: u32 = 3;
+
+/// How often a check is repeated from scratch when a write found a widget changed since the
+/// status it was planned on (compare-and-swap miss).
+const MAX_STALE_RETRIES: u32 = 2;
+
+/// Entries of `recently_written` older than this are dropped.
+const RECENT_KEEP: Duration = Duration::from_secs(60);
 
 /// Handle to the running worker thread.
 pub struct AppHandle {
@@ -111,7 +119,7 @@ pub fn spawn(state: State, observer: impl Fn(AppEvent) + Send + 'static) -> io::
             rx,
             Plasma::connect,
             state,
-            |s| s.save(),
+            Persist::on_disk(),
             observer,
             Timing::default(),
         )
@@ -136,6 +144,39 @@ pub fn sync_once<P: PlasmaApi>(api: &P) -> Result<Report, PlasmaError> {
     api.status()
 }
 
+/// True if the plan for this type writes to Plasma.
+fn writes(tp: &TypePlan) -> bool {
+    matches!(tp.action, Action::Sync(_) | Action::Bootstrap(_))
+}
+
+/// One script call for all syncing types: merged desired states, CAS fingerprints and panels.
+fn script_input(syncing: &[&TypePlan]) -> ScriptInput {
+    let mut desired = Desired::new();
+    let mut expect = BTreeMap::new();
+    let mut panels = BTreeSet::new();
+    for tp in syncing {
+        if let Action::Sync(sync) | Action::Bootstrap(sync) = &tp.action {
+            desired.insert(tp.widget_type.clone(), sync.desired.clone());
+            expect.extend(sync.expect.iter().map(|(k, v)| (*k, v.clone())));
+            panels.extend(sync.target_panels.iter().copied());
+        }
+    }
+    ScriptInput {
+        desired: Some(desired),
+        expect: Some(expect),
+        targets: Some(panels.into_iter().collect()),
+    }
+}
+
+/// The conflict hints of all syncing types in one line.
+fn notice_of(syncing: &[&TypePlan]) -> Option<String> {
+    let notes: Vec<&str> = syncing
+        .iter()
+        .filter_map(|tp| tp.notice.as_deref())
+        .collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
 /// Why an operation ended early.
 enum Stop {
     /// Shutdown requested (or all senders are gone): leave the worker loop.
@@ -146,6 +187,40 @@ enum Stop {
 
 type Res<T> = Result<T, Stop>;
 type SaveFn = Box<dyn FnMut(&State) -> io::Result<()>>;
+type SaveSnapshotFn = Box<dyn FnMut(&Snapshot) -> io::Result<()>>;
+
+/// What the worker keeps on disk: the user's state and the snapshot of the agreed configs.
+struct Persist {
+    snapshot: Snapshot,
+    save_state: SaveFn,
+    save_snapshot: SaveSnapshotFn,
+}
+
+impl Persist {
+    /// The real files. A snapshot that cannot be read starts empty (and is logged).
+    fn on_disk() -> Self {
+        let (snapshot, status) = Snapshot::load();
+        match status {
+            LoadStatus::Corrupt => eprintln!("kdetaskbarsync: snapshot unreadable, starting empty"),
+            LoadStatus::VersionMismatch => {
+                eprintln!("kdetaskbarsync: snapshot has another version, starting empty");
+            }
+            LoadStatus::Loaded | LoadStatus::Missing => {}
+        }
+        Persist {
+            snapshot,
+            save_state: Box::new(|s| s.save()),
+            save_snapshot: Box::new(|s| s.save()),
+        }
+    }
+}
+
+/// How one check cycle ended.
+enum Cycle {
+    Done,
+    /// A write found a widget changed since it was planned: nothing was committed, plan again.
+    Stale,
+}
 
 /// The worker's state and logic. Generic over the Plasma client so tests can use a fake.
 struct Worker<P, C> {
@@ -156,6 +231,10 @@ struct Worker<P, C> {
     api: Option<P>,
     state: State,
     save: SaveFn,
+    snapshot: Snapshot,
+    save_snapshot: SaveSnapshotFn,
+    /// Widgets we wrote and when: their new config is an echo, not a user change.
+    recently_written: HashMap<u32, Instant>,
     emit: Box<dyn Fn(AppEvent)>,
     timing: Timing,
     /// Index into the backoff table; reset by every successful call.
@@ -177,7 +256,7 @@ where
         rx: Receiver<Msg>,
         connect: C,
         state: State,
-        save: impl FnMut(&State) -> io::Result<()> + 'static,
+        persist: Persist,
         emit: impl Fn(AppEvent) + 'static,
         timing: Timing,
     ) -> Self {
@@ -187,7 +266,10 @@ where
             connect,
             api: None,
             state,
-            save: Box::new(save),
+            save: persist.save_state,
+            snapshot: persist.snapshot,
+            save_snapshot: persist.save_snapshot,
+            recently_written: HashMap::new(),
             emit: Box::new(emit),
             timing,
             attempt: 0,
@@ -198,12 +280,16 @@ where
         }
     }
 
-    /// Runs until `Shutdown` arrives or every sender is dropped.
-    fn run(mut self) {
+    /// Reports the stored settings and runs the first check.
+    fn start(&mut self) -> Res<()> {
         (self.emit)(AppEvent::AutoSync(self.state.auto_sync));
         (self.emit)(AppEvent::SourceMode(self.state.source_mode));
-        let auto = self.state.auto_sync;
-        if let Err(Stop::Shutdown) = self.check(auto) {
+        self.check(self.state.auto_sync)
+    }
+
+    /// Runs until `Shutdown` arrives or every sender is dropped.
+    fn run(mut self) {
+        if let Err(Stop::Shutdown) = self.start() {
             return;
         }
         loop {
@@ -228,10 +314,7 @@ where
             }
             Msg::SyncNow => {
                 self.stuck_syncs = 0;
-                let before = self.call(|p| p.status())?;
-                let report = self.sync_cycle(&before)?;
-                self.emit_status(report);
-                Ok(())
+                self.check(true)
             }
             Msg::SetAutoSync(on) => {
                 if self.state.auto_sync != on {
@@ -246,7 +329,8 @@ where
                 if on { self.check(true) } else { Ok(()) }
             }
             Msg::SetSourceMode(mode) => {
-                if self.state.source_mode != mode {
+                let changed = self.state.source_mode != mode;
+                if changed {
                     self.state.source_mode = mode;
                     if let Err(e) = (self.save)(&self.state) {
                         let text = format!("could not save state: {e}");
@@ -255,52 +339,231 @@ where
                     }
                 }
                 (self.emit)(AppEvent::SourceMode(mode));
-                Ok(())
+                if changed && self.state.auto_sync {
+                    self.check(true)
+                } else {
+                    Ok(())
+                }
             }
             Msg::Shutdown => Err(Stop::Shutdown),
         }
     }
 
-    /// Reads the status, syncs if allowed and needed, and emits the resulting status.
+    /// Runs one check cycle: read the status, let the planner decide and, if `allow_sync`,
+    /// apply the plan. A cycle that finds a widget changed under its feet is repeated.
     fn check(&mut self, allow_sync: bool) -> Res<()> {
-        let report = self.call(|p| p.status())?;
-        if !report.needs_sync() {
-            self.stuck_syncs = 0;
-            self.emit_status(report);
-            return Ok(());
+        let mut retries = 0;
+        loop {
+            match self.cycle(allow_sync)? {
+                Cycle::Done => return Ok(()),
+                Cycle::Stale if retries < MAX_STALE_RETRIES => retries += 1,
+                Cycle::Stale => {
+                    self.report_error(
+                        "sync: widgets kept changing while writing, giving up for now",
+                    );
+                    let report = self.read_status()?;
+                    self.emit_status(report);
+                    return Ok(());
+                }
+            }
         }
+    }
+
+    /// The status request: relative to the snapshot's canonical configs, or, without a
+    /// snapshot, to the legacy master.
+    fn status_input(&self) -> ScriptInput {
+        let desired: Desired = self
+            .snapshot
+            .types()
+            .filter_map(|(ty, entry)| {
+                let config = serde_json::from_value::<Config>(entry.canonical.clone()).ok()?;
+                Some((ty.to_string(), config))
+            })
+            .collect();
+        ScriptInput {
+            desired: (!desired.is_empty()).then_some(desired),
+            ..ScriptInput::default()
+        }
+    }
+
+    fn read_status(&mut self) -> Res<Report> {
+        let input = self.status_input();
+        self.call(|p| p.status_with(&input))
+    }
+
+    fn cycle(&mut self, allow_sync: bool) -> Res<Cycle> {
+        let report = self.read_status()?;
+        let now = Instant::now();
+        self.recently_written
+            .retain(|_, at| now.saturating_duration_since(*at) < RECENT_KEEP);
+        let plan = planner::decide(&Input {
+            report: &report,
+            snapshot: &self.snapshot,
+            mode: self.state.source_mode,
+            recently_written: &self.recently_written,
+            now,
+            settle: SETTLE,
+            force_source: None,
+        });
         if !allow_sync {
+            // Display only: the planner's view of who changed, nothing is written or committed.
+            self.emit_source(&plan, &report);
             self.emit_status(report);
-            return Ok(());
+            return Ok(Cycle::Done);
+        }
+        let syncing: Vec<&TypePlan> = plan.types.iter().filter(|tp| writes(tp)).collect();
+        if syncing.is_empty() {
+            self.commit(&plan, &HashSet::new());
+            self.stuck_syncs = 0;
+            let report = self.rebaselined(report)?;
+            self.emit_status(report);
+            return Ok(Cycle::Done);
         }
         if self.stuck_syncs >= MAX_STUCK_SYNCS {
             self.report_error("automatic sync does not converge, giving up until \"sync now\"");
             self.emit_status(report);
-            return Ok(());
+            return Ok(Cycle::Done);
         }
-        let after = self.sync_cycle(&report)?;
-        if after.needs_sync() {
-            self.stuck_syncs += 1;
-        } else {
-            self.stuck_syncs = 0;
-        }
-        self.emit_status(after);
-        Ok(())
-    }
 
-    /// Writes the master's values to the other panels and returns the status afterwards.
-    /// `before` is the status the decision is based on: its master config is the desired state.
-    ///
-    /// A pure reorder of `launchers` is applied live by the script itself (remove all rows,
-    /// re-insert, flip a filter), so a single `sync` call is enough.
-    fn sync_cycle(&mut self, before: &Report) -> Res<Report> {
-        let input = input_for(before);
+        // Write-ahead: the snapshot already says what the panels are about to look like and
+        // that this is not verified yet. A crash in between is then a recovery, not a conflict.
+        let backup = self.snapshot.clone();
+        let mut write_ahead = false;
+        for tp in &syncing {
+            if let Some(new) = &tp.new_snapshot {
+                self.store_type(&tp.widget_type, new);
+                write_ahead = true;
+            }
+        }
+        if write_ahead {
+            self.snapshot.set_pending(true);
+            self.persist_snapshot();
+        }
+
+        let input = script_input(&syncing);
         let done = self.call(|p| p.sync_with(&input))?;
         self.last_sync = Some(SystemTime::now());
+        let written = Instant::now();
+        for w in done.results.iter().filter(|w| !w.changed_keys.is_empty()) {
+            if let Some(id) = w.widget {
+                self.recently_written.insert(id, written);
+            }
+        }
         if let Some(first) = done.errors.first() {
             self.report_error(format!("sync: {first}"));
         }
-        self.call(|p| p.status())
+        if done.results.iter().any(|w| w.stale) {
+            // The user touched a widget between status and write: forget the write-ahead, the
+            // next round plans from what is there now.
+            self.snapshot = backup;
+            self.persist_snapshot();
+            return Ok(Cycle::Stale);
+        }
+
+        let after = self.read_status()?;
+        let synced: HashSet<&str> = syncing.iter().map(|tp| tp.widget_type.as_str()).collect();
+        let converged = !after.results.iter().any(|w| {
+            synced.contains(w.widget_type.as_str()) && (w.needs_sync() || w.status == Status::Error)
+        });
+        if converged {
+            let skip: HashSet<&str> = plan
+                .types
+                .iter()
+                .filter(|tp| writes(tp) && !synced.contains(tp.widget_type.as_str()))
+                .map(|tp| tp.widget_type.as_str())
+                .collect();
+            self.commit(&plan, &skip);
+            self.stuck_syncs = 0;
+        } else {
+            self.stuck_syncs += 1;
+        }
+        let notice = notice_of(&syncing);
+        (self.emit)(AppEvent::Notice(notice));
+        self.emit_source(&plan, &report);
+        let after = self.rebaselined(after)?;
+        self.emit_status(after);
+        Ok(Cycle::Done)
+    }
+
+    /// Stores a planned canonical config and member list in the snapshot (memory only).
+    fn store_type(&mut self, widget_type: &str, new: &planner::NewSnapshot) {
+        match serde_json::to_value(&new.canonical) {
+            Ok(value) => self
+                .snapshot
+                .set_type(widget_type, value, new.members.clone()),
+            Err(e) => self.report_error(format!("could not store the snapshot: {e}")),
+        }
+    }
+
+    /// Saves the snapshot; a failure is reported but does not stop the sync.
+    fn persist_snapshot(&mut self) {
+        if let Err(e) = (self.save_snapshot)(&self.snapshot) {
+            let text = format!("could not save snapshot: {e}");
+            eprintln!("kdetaskbarsync: {text}");
+            self.report_error(text);
+        }
+    }
+
+    /// Makes the planned snapshots of the verified (or never changing) types final and clears
+    /// `pending`. Types in `skip` stay as they are.
+    fn commit(&mut self, plan: &Plan, skip: &HashSet<&str>) {
+        let before = self.snapshot.clone();
+        for tp in &plan.types {
+            if let Some(new) = &tp.new_snapshot
+                && !skip.contains(tp.widget_type.as_str())
+            {
+                self.store_type(&tp.widget_type, new);
+            }
+        }
+        self.snapshot.set_pending(false);
+        if self.snapshot != before {
+            self.persist_snapshot();
+        }
+    }
+
+    /// A status read before the snapshot got new types compared against the legacy master or
+    /// had no baseline for them: read it again so the table shows the final state.
+    fn rebaselined(&mut self, report: Report) -> Res<Report> {
+        let outdated = report.results.iter().any(|w| {
+            w.status == Status::Master
+                || (w.status == Status::NoBaseline
+                    && self.snapshot.type_entry(&w.widget_type).is_some())
+        });
+        if outdated {
+            self.read_status()
+        } else {
+            Ok(report)
+        }
+    }
+
+    /// Reports the panel the planned change comes from, for the window.
+    fn emit_source(&self, plan: &Plan, report: &Report) {
+        let panel = plan
+            .types
+            .iter()
+            .find_map(|tp| match (&tp.action, tp.reason) {
+                (
+                    Action::Sync(sync),
+                    Reason::SingleSource
+                    | Reason::SameChange
+                    | Reason::Merged
+                    | Reason::Conflict
+                    | Reason::Primary
+                    | Reason::Forced,
+                ) => match &sync.source {
+                    Source::Panel(panel) => Some(*panel),
+                    Source::Merged(panels) => panels.first().copied(),
+                    Source::Canonical => None,
+                },
+                _ => None,
+            });
+        let source = panel.and_then(|p| {
+            let screen = report.results.iter().find(|w| w.panel == p)?.screen;
+            Some((p, screen))
+        });
+        if source.is_some() {
+            (self.emit)(AppEvent::LastSource(source));
+        }
     }
 
     fn emit_status(&self, report: Report) {
@@ -400,45 +663,166 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plasma::{FpReport, Mode, Status};
-    use std::cell::RefCell;
+    use crate::config::{Entry, Value};
+    use crate::plasma::{FpEntry, FpReport, Master, Mode, Primary, WidgetResult};
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
-    const LIVE: &str = include_str!("../tests/fixtures/status_live.json");
-    const LIVE_V2: &str = include_str!("../tests/fixtures/status_v2_live.json");
+    const TASKS: &str = "org.kde.plasma.icontasks";
+    const TRAY: &str = "org.kde.plasma.systemtray";
+    /// The panel on screen 0.
+    const PRIMARY: u32 = 179;
+    const PANELS: [(u32, i32); 3] = [(179, 0), (104, 1), (79, 2)];
+    const BASE_L: [&str; 3] = [
+        "applications:a.desktop",
+        "applications:b.desktop",
+        "applications:c.desktop",
+    ];
+    const BASE_T: [&str; 2] = ["org.kde.plasma.a", "org.kde.plasma.b"];
 
-    fn parse(json: &str) -> Report {
-        Report::parse(json).expect("fixture parses")
+    /// Widget ids: the task manager of panel `p` is `p + 1000`, its tray `p + 2000`.
+    fn tw(panel: u32) -> u32 {
+        panel + 1000
+    }
+    fn yw(panel: u32) -> u32 {
+        panel + 2000
     }
 
-    /// A report where panel 104's taskbar differs in `launchers`.
-    fn differs_report() -> Report {
-        let mut r = parse(LIVE);
-        let w = &mut r.results[2];
-        assert_eq!(w.panel, 104);
-        w.status = Status::Differs;
-        w.diff_keys = Some(vec!["launchers".into()]);
-        r
+    fn entry(list: bool, set: bool, items: &[&str]) -> Entry {
+        Entry {
+            list,
+            set,
+            v: Value::List(items.iter().map(|s| s.to_string()).collect()),
+        }
     }
 
-    /// Fake plasmashell: `dirty` means panel 104 differs; `sync` cleans it.
+    fn cfg(entries: Vec<(&str, Entry)>) -> Config {
+        Config {
+            keys: entries.iter().map(|(k, _)| k.to_string()).collect(),
+            vals: entries
+                .into_iter()
+                .map(|(k, e)| (k.to_string(), e))
+                .collect(),
+        }
+    }
+
+    fn tasks(launchers: &[&str]) -> Config {
+        cfg(vec![
+            (
+                "indicateAudioStreams",
+                Entry {
+                    list: false,
+                    set: false,
+                    v: Value::Scalar("false".into()),
+                },
+            ),
+            ("launchers", entry(true, false, launchers)),
+        ])
+    }
+
+    fn tray(extra: &[&str]) -> Config {
+        cfg(vec![
+            ("extraItems", entry(true, true, extra)),
+            ("hiddenItems", entry(true, true, &["h"])),
+        ])
+    }
+
+    fn strs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn with(base: &[&str], extra: &str) -> Vec<String> {
+        let mut v = strs(base);
+        v.push(extra.to_string());
+        v
+    }
+
+    fn launchers(c: &Config) -> Vec<String> {
+        match &c.vals["launchers"].v {
+            Value::List(l) => l.clone(),
+            Value::Scalar(s) => vec![s.clone()],
+        }
+    }
+
+    fn set_launchers(c: &mut Config, items: &[String]) {
+        let items: Vec<&str> = items.iter().map(String::as_str).collect();
+        c.vals
+            .insert("launchers".into(), entry(true, false, &items));
+    }
+
+    /// An edit the user makes at a chosen moment, and whether it stays armed for later calls.
+    type Race = (Rc<dyn Fn(&mut Vec<FakeWidget>)>, bool);
+
+    #[derive(Clone)]
+    struct FakeWidget {
+        panel: u32,
+        screen: i32,
+        ty: &'static str,
+        widget: u32,
+        config: Config,
+    }
+
+    /// Three panels (179/104/79 on screens 0/1/2), each with a task manager and a tray, all
+    /// looking the same.
+    fn world() -> Vec<FakeWidget> {
+        PANELS
+            .iter()
+            .flat_map(|&(panel, screen)| {
+                [
+                    FakeWidget {
+                        panel,
+                        screen,
+                        ty: TASKS,
+                        widget: tw(panel),
+                        config: tasks(&BASE_L),
+                    },
+                    FakeWidget {
+                        panel,
+                        screen,
+                        ty: TRAY,
+                        widget: yw(panel),
+                        config: tray(&BASE_T),
+                    },
+                ]
+            })
+            .collect()
+    }
+
+    /// A snapshot in which `BASE_L`/`BASE_T` are agreed and all three panels are members.
+    fn agreed() -> Snapshot {
+        let mut snap = Snapshot::default();
+        let value = |c: Config| serde_json::to_value(c).expect("serialises");
+        let members = |f: fn(u32) -> u32| PANELS.iter().map(|(p, _)| f(*p)).collect::<Vec<_>>();
+        let mut t = members(tw);
+        t.sort_unstable();
+        let mut y = members(yw);
+        y.sort_unstable();
+        snap.set_type(TASKS, value(tasks(&BASE_L)), t);
+        snap.set_type(TRAY, value(tray(&BASE_T)), y);
+        snap
+    }
+
+    /// Fake plasmashell: a list of widgets that status, sync and fp calls read and write like
+    /// the real script does (compare against `DESIRED`, compare-and-swap with `EXPECT`,
+    /// restrict writes to `TARGETS`).
     #[derive(Default)]
     struct Sim {
+        widgets: Vec<FakeWidget>,
         log: Vec<&'static str>,
         /// Script mode and input of every call, in order.
         inputs: Vec<(Mode, ScriptInput)>,
-        dirty: bool,
-        /// A sync that never fixes anything.
+        /// Widget ids written by sync calls, in order.
+        writes: Vec<u32>,
+        /// A sync that never changes anything.
         stuck: bool,
-        /// Status reports come from the v2 live fixture, i.e. they carry configs.
-        v2: bool,
         /// Errors returned by the next calls, in order.
         fail_next: VecDeque<PlasmaError>,
         /// Errors returned by the next connection attempts, in order.
         connect_fail: VecDeque<PlasmaError>,
         connects: u32,
-        /// Plasma becomes dirty (someone edited the master) at this status call, 1-based.
-        dirty_at_status_call: Option<usize>,
+        /// The user edits something right before the next sync call looks at the widgets
+        /// (the closure, and whether it stays armed for later calls).
+        race: Option<Race>,
     }
 
     impl Sim {
@@ -451,10 +835,96 @@ mod tests {
     struct Fake(Rc<RefCell<Sim>>);
 
     impl Fake {
+        fn with_world(widgets: Vec<FakeWidget>) -> Fake {
+            let fake = Fake::default();
+            fake.0.borrow_mut().widgets = widgets;
+            fake
+        }
+
         fn enter(&self, what: &'static str) -> Result<(), PlasmaError> {
             let mut sim = self.0.borrow_mut();
             sim.log.push(what);
             sim.fail_next.pop_front().map_or(Ok(()), Err)
+        }
+
+        fn count(&self, what: &str) -> usize {
+            self.0.borrow().count(what)
+        }
+
+        /// The user changes a widget's config.
+        fn edit(&self, widget: u32, f: impl FnOnce(&mut Config)) {
+            let mut sim = self.0.borrow_mut();
+            let w = sim
+                .widgets
+                .iter_mut()
+                .find(|w| w.widget == widget)
+                .expect("widget exists");
+            f(&mut w.config);
+        }
+
+        fn config(&self, widget: u32) -> Config {
+            let sim = self.0.borrow();
+            sim.widgets
+                .iter()
+                .find(|w| w.widget == widget)
+                .expect("widget exists")
+                .config
+                .clone()
+        }
+
+        fn launchers(&self, panel: u32) -> Vec<String> {
+            launchers(&self.config(tw(panel)))
+        }
+
+        fn is_uniform(&self, ty: &str) -> bool {
+            let sim = self.0.borrow();
+            let mut canons = sim
+                .widgets
+                .iter()
+                .filter(|w| w.ty == ty)
+                .map(|w| w.config.canon());
+            let first = canons.next();
+            canons.all(|c| Some(c) == first)
+        }
+    }
+
+    fn result_of(w: &FakeWidget, status: Status) -> WidgetResult {
+        WidgetResult {
+            panel: w.panel,
+            screen: w.screen,
+            widget_type: w.ty.to_string(),
+            widget: Some(w.widget),
+            status,
+            changed_keys: vec![],
+            diff_keys: (status == Status::Differs).then(|| vec!["launchers".to_string()]),
+            verified_in_sync: None,
+            reorder_only_keys: None,
+            unresolved_keys: None,
+            error: None,
+            config: Some(w.config.clone()),
+            canon: Some(w.config.canon()),
+            fp: Some(w.config.canon().fp()),
+            stale: false,
+            not_targeted: false,
+        }
+    }
+
+    fn report_of(mode: Mode, results: Vec<WidgetResult>) -> Report {
+        Report {
+            mode,
+            plasma: "6.8.4".into(),
+            master: Some(Master {
+                panel: PRIMARY,
+                screen: 0,
+                candidates: 1,
+            }),
+            primary: Some(Primary {
+                panel: PRIMARY,
+                screen: 0,
+            }),
+            results,
+            skipped: vec![],
+            errors: vec![],
         }
     }
 
@@ -462,75 +932,243 @@ mod tests {
         fn run(&self, mode: Mode, input: &ScriptInput) -> Result<Report, PlasmaError> {
             self.0.borrow_mut().inputs.push((mode, input.clone()));
             match mode {
-                Mode::Status => self.status_impl(),
-                Mode::Sync => self.sync_impl(),
-                Mode::Fp => Err(PlasmaError::Script("fp mode is not simulated".into())),
+                Mode::Status => self.status_impl(input),
+                Mode::Sync => self.sync_impl(input),
+                Mode::Fp => Err(PlasmaError::Script("use fingerprints()".into())),
             }
         }
 
         fn fingerprints(&self) -> Result<FpReport, PlasmaError> {
             self.enter("fp")?;
-            Ok(FpReport::default())
+            let sim = self.0.borrow();
+            Ok(FpReport {
+                results: sim
+                    .widgets
+                    .iter()
+                    .filter(|w| w.screen >= 0)
+                    .map(|w| FpEntry {
+                        panel: w.panel,
+                        screen: w.screen,
+                        widget_type: w.ty.to_string(),
+                        widget: w.widget,
+                        fp: w.config.canon().fp(),
+                    })
+                    .collect(),
+                errors: vec![],
+            })
         }
     }
 
     impl Fake {
-        fn status_impl(&self) -> Result<Report, PlasmaError> {
+        fn status_impl(&self, input: &ScriptInput) -> Result<Report, PlasmaError> {
             self.enter("status")?;
-            let mut sim = self.0.borrow_mut();
-            if Some(sim.count("status")) == sim.dirty_at_status_call {
-                sim.dirty = true;
+            let sim = self.0.borrow();
+            let mut results = Vec::new();
+            for w in sim.widgets.iter().filter(|w| w.screen >= 0) {
+                let canon = w.config.canon();
+                let status = match &input.desired {
+                    Some(desired) => match desired.get(w.ty) {
+                        None => Status::NoBaseline,
+                        Some(c) if c.canon() == canon => Status::InSync,
+                        Some(_) => Status::Differs,
+                    },
+                    // legacy: the first widget of each type on screen 0 is the master
+                    None => {
+                        let master = sim
+                            .widgets
+                            .iter()
+                            .find(|m| m.ty == w.ty && m.screen == 0)
+                            .map(|m| (m.widget, m.config.canon()));
+                        match master {
+                            Some((id, _)) if id == w.widget => Status::Master,
+                            _ if w.screen == 0 => continue,
+                            Some((_, c)) if c == canon => Status::InSync,
+                            Some(_) => Status::Differs,
+                            None => continue,
+                        }
+                    }
+                };
+                results.push(result_of(w, status));
             }
-            let mut report = if sim.dirty {
-                differs_report()
-            } else {
-                parse(LIVE)
-            };
-            if sim.v2 {
-                let v2 = parse(LIVE_V2);
-                for (w, v2w) in report.results.iter_mut().zip(&v2.results) {
-                    w.config = v2w.config.clone();
-                }
-            }
-            Ok(report)
+            Ok(report_of(Mode::Status, results))
         }
 
-        fn sync_impl(&self) -> Result<Report, PlasmaError> {
+        fn sync_impl(&self, input: &ScriptInput) -> Result<Report, PlasmaError> {
             self.enter("sync")?;
-            let mut sim = self.0.borrow_mut();
-            if !sim.stuck {
-                sim.dirty = false;
+            let race = {
+                let mut sim = self.0.borrow_mut();
+                match sim.race.take() {
+                    Some((f, repeat)) => {
+                        if repeat {
+                            sim.race = Some((f.clone(), true));
+                        }
+                        Some(f)
+                    }
+                    None => None,
+                }
+            };
+            let mut guard = self.0.borrow_mut();
+            let sim = &mut *guard;
+            if let Some(f) = race {
+                f(&mut sim.widgets);
             }
-            Ok(parse(LIVE))
+            let desired = input.desired.clone().unwrap_or_default();
+            let mut results = Vec::new();
+            for w in sim.widgets.iter_mut().filter(|w| w.screen >= 0) {
+                let Some(want) = desired.get(w.ty) else {
+                    continue;
+                };
+                let differs = w.config.canon() != want.canon();
+                let mut r = result_of(
+                    w,
+                    if differs {
+                        Status::Differs
+                    } else {
+                        Status::InSync
+                    },
+                );
+                if differs {
+                    let targeted = input.targets.as_ref().is_none_or(|t| t.contains(&w.panel));
+                    let expected = input.expect.as_ref().and_then(|e| e.get(&w.widget));
+                    if !targeted {
+                        r.not_targeted = true;
+                    } else if expected.is_some_and(|fp| *fp != w.config.canon().fp()) {
+                        r.stale = true;
+                    } else if !sim.stuck {
+                        w.config = want.clone();
+                        sim.writes.push(w.widget);
+                        r.changed_keys = vec!["launchers".into()];
+                        r.verified_in_sync = Some(true);
+                    }
+                }
+                results.push(r);
+            }
+            Ok(report_of(Mode::Sync, results))
+        }
+    }
+
+    type SaveStateFn = Rc<dyn Fn(&State) -> io::Result<()>>;
+
+    /// How a test worker is set up.
+    struct Opts {
+        auto_sync: bool,
+        mode: SourceMode,
+        poll_ms: u32,
+        snapshot: Snapshot,
+        timing: Timing,
+        /// `Shutdown` is sent once this many status events were emitted. Needed when the
+        /// worker waits (backoff): a queued `Shutdown` would end that wait right away.
+        stop_after_statuses: Option<usize>,
+        save_state: SaveStateFn,
+    }
+
+    impl Opts {
+        fn new(auto_sync: bool) -> Opts {
+            Opts {
+                auto_sync,
+                mode: SourceMode::Any,
+                poll_ms: 0,
+                snapshot: agreed(),
+                timing: fast(),
+                stop_after_statuses: None,
+                save_state: Rc::new(|_| Ok(())),
+            }
+        }
+    }
+
+    fn fast() -> Timing {
+        Timing {
+            backoff: vec![Duration::from_millis(1), Duration::from_millis(2)],
+        }
+    }
+
+    type ConnectFn = Box<dyn FnMut() -> Result<Fake, PlasmaError>>;
+    type TestWorker = Worker<Fake, ConnectFn>;
+
+    /// A worker on a fake plus everything it reported and saved.
+    struct Rig {
+        worker: TestWorker,
+        tx: mpsc::Sender<Msg>,
+        events: Rc<RefCell<Vec<AppEvent>>>,
+        /// `auto_sync` of every saved state.
+        states: Rc<RefCell<Vec<bool>>>,
+        snapshots: Rc<RefCell<Vec<Snapshot>>>,
+    }
+
+    fn rig(sim: &Fake, opts: Opts) -> Rig {
+        let (tx, rx) = mpsc::channel();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let states = Rc::new(RefCell::new(Vec::new()));
+        let snapshots = Rc::new(RefCell::new(Vec::new()));
+        let connect_sim = sim.clone();
+        let (ev, st, sn) = (events.clone(), states.clone(), snapshots.clone());
+        let stop_tx = tx.clone();
+        let stop_after = opts.stop_after_statuses;
+        let save_state = opts.save_state;
+        let connect: ConnectFn = Box::new(move || {
+            let mut inner = connect_sim.0.borrow_mut();
+            inner.connects += 1;
+            match inner.connect_fail.pop_front() {
+                Some(e) => Err(e),
+                None => Ok(connect_sim.clone()),
+            }
+        });
+        let worker = Worker::new(
+            rx,
+            connect,
+            State {
+                auto_sync: opts.auto_sync,
+                source_mode: opts.mode,
+                poll_ms: opts.poll_ms,
+            },
+            Persist {
+                snapshot: opts.snapshot,
+                save_state: Box::new(move |s| {
+                    st.borrow_mut().push(s.auto_sync);
+                    save_state(s)
+                }),
+                save_snapshot: Box::new(move |s| {
+                    sn.borrow_mut().push(s.clone());
+                    Ok(())
+                }),
+            },
+            move |e| {
+                let mut events = ev.borrow_mut();
+                events.push(e);
+                let seen = events
+                    .iter()
+                    .filter(|e| matches!(e, AppEvent::Status { .. }))
+                    .count();
+                if Some(seen) == stop_after {
+                    // The receiver is alive as long as the worker is.
+                    let _ = stop_tx.send(Msg::Shutdown);
+                }
+            },
+            opts.timing,
+        );
+        Rig {
+            worker,
+            tx,
+            events,
+            states,
+            snapshots,
         }
     }
 
     struct Outcome {
         events: Vec<AppEvent>,
+        /// `auto_sync` of every saved state.
         saved: Vec<bool>,
+        snapshots: Vec<Snapshot>,
     }
 
     impl Outcome {
         fn statuses(&self) -> Vec<(&Report, Option<SystemTime>)> {
-            self.events
-                .iter()
-                .filter_map(|e| match e {
-                    AppEvent::Status { report, last_sync } => Some((report, *last_sync)),
-                    _ => None,
-                })
-                .collect()
+            statuses(&self.events)
         }
-
         fn errors(&self) -> Vec<&str> {
-            self.events
-                .iter()
-                .filter_map(|e| match e {
-                    AppEvent::Error(t) => Some(t.as_str()),
-                    _ => None,
-                })
-                .collect()
+            errors(&self.events)
         }
-
         fn auto_sync_events(&self) -> Vec<bool> {
             self.events
                 .iter()
@@ -542,225 +1180,495 @@ mod tests {
         }
     }
 
-    fn fast() -> Timing {
-        Timing {
-            backoff: vec![Duration::from_millis(1), Duration::from_millis(2)],
-        }
+    fn statuses(events: &[AppEvent]) -> Vec<(&Report, Option<SystemTime>)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AppEvent::Status { report, last_sync } => Some((report, *last_sync)),
+                _ => None,
+            })
+            .collect()
     }
 
-    /// Queues `msgs` followed by `Shutdown`, runs the worker to completion on this thread.
-    fn run_with(sim: &Fake, auto_sync: bool, msgs: &[Msg], timing: Timing) -> Outcome {
-        run_full(sim, auto_sync, msgs, timing, None, |_| Ok(()))
+    fn errors(events: &[AppEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AppEvent::Error(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 
-    /// Like `run`, but `Shutdown` is sent only once `statuses` status events were emitted.
-    /// Needed when the worker waits (backoff): a queued `Shutdown` would
-    /// end that wait right away.
-    fn run_until(sim: &Fake, auto_sync: bool, msgs: &[Msg], statuses: usize) -> Outcome {
-        run_full(sim, auto_sync, msgs, fast(), Some(statuses), |_| Ok(()))
+    fn notices(events: &[AppEvent]) -> Vec<Option<&str>> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AppEvent::Notice(n) => Some(n.as_deref()),
+                _ => None,
+            })
+            .collect()
     }
 
-    fn run_full(
-        sim: &Fake,
-        auto_sync: bool,
-        msgs: &[Msg],
-        timing: Timing,
-        stop_after_statuses: Option<usize>,
-        save_result: impl Fn(&State) -> io::Result<()> + 'static,
-    ) -> Outcome {
-        let (tx, rx) = mpsc::channel();
+    fn sources(events: &[AppEvent]) -> Vec<Option<(u32, i32)>> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AppEvent::LastSource(s) => Some(*s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Queues `msgs` followed by `Shutdown` (unless `stop_after_statuses` is set) and runs
+    /// the worker to completion on this thread.
+    fn go(sim: &Fake, opts: Opts, msgs: &[Msg]) -> Outcome {
+        let stop_after = opts.stop_after_statuses.is_some();
+        let rig = rig(sim, opts);
         for m in msgs {
-            tx.send(*m).expect("receiver alive");
+            rig.tx.send(*m).expect("receiver alive");
         }
-        if stop_after_statuses.is_none() {
-            tx.send(Msg::Shutdown).expect("receiver alive");
+        if !stop_after {
+            rig.tx.send(Msg::Shutdown).expect("receiver alive");
         }
-        let stop_tx = tx.clone();
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let saved = Rc::new(RefCell::new(Vec::new()));
-        let connect_sim = sim.clone();
-        let (ev, sv) = (events.clone(), saved.clone());
-        Worker::new(
-            rx,
-            move || {
-                let mut inner = connect_sim.0.borrow_mut();
-                inner.connects += 1;
-                match inner.connect_fail.pop_front() {
-                    Some(e) => Err(e),
-                    None => Ok(connect_sim.clone()),
-                }
-            },
-            State {
-                auto_sync,
-                ..State::default()
-            },
-            move |s| {
-                sv.borrow_mut().push(s.auto_sync);
-                save_result(s)
-            },
-            move |e| {
-                let mut events = ev.borrow_mut();
-                events.push(e);
-                let seen = events
-                    .iter()
-                    .filter(|e| matches!(e, AppEvent::Status { .. }))
-                    .count();
-                if Some(seen) == stop_after_statuses {
-                    stop_tx.send(Msg::Shutdown).expect("receiver alive");
-                }
-            },
-            timing,
-        )
-        .run();
+        let Rig {
+            worker,
+            tx,
+            events,
+            states,
+            snapshots,
+        } = rig;
+        worker.run();
         drop(tx);
-        let events = events.borrow().clone();
-        let saved = saved.borrow().clone();
-        Outcome { events, saved }
+        Outcome {
+            events: events.borrow().clone(),
+            saved: states.borrow().clone(),
+            snapshots: snapshots.borrow().clone(),
+        }
     }
 
     fn run(sim: &Fake, auto_sync: bool, msgs: &[Msg]) -> Outcome {
-        run_with(sim, auto_sync, msgs, fast())
+        go(sim, Opts::new(auto_sync), msgs)
     }
 
-    fn dirty_sim() -> Fake {
-        let f = Fake::default();
-        f.0.borrow_mut().dirty = true;
-        f
+    fn run_until(sim: &Fake, auto_sync: bool, msgs: &[Msg], statuses: usize) -> Outcome {
+        let mut opts = Opts::new(auto_sync);
+        opts.stop_after_statuses = Some(statuses);
+        go(sim, opts, msgs)
     }
+
+    /// A worker that is driven step by step: nothing runs until the test says so.
+    struct Steps {
+        rig: Rig,
+    }
+
+    impl Steps {
+        fn new(sim: Fake, opts: Opts) -> Steps {
+            Steps {
+                rig: rig(&sim, opts),
+            }
+        }
+
+        /// Starts the worker (initial events and first check).
+        fn started(sim: Fake, opts: Opts) -> Steps {
+            let mut steps = Steps::new(sim, opts);
+            assert!(steps.rig.worker.start().is_ok());
+            steps
+        }
+
+        fn send(&mut self, msg: Msg) {
+            assert!(self.rig.worker.handle(msg).is_ok());
+        }
+
+        fn events(&self) -> Vec<AppEvent> {
+            self.rig.events.borrow().clone()
+        }
+
+        fn snapshot(&self) -> &Snapshot {
+            &self.rig.worker.snapshot
+        }
+
+        /// The canonical launchers of the task manager in the worker's snapshot.
+        fn canonical_launchers(&self) -> Vec<String> {
+            let entry = self
+                .snapshot()
+                .type_entry(TASKS)
+                .expect("tasks in snapshot");
+            launchers(&serde_json::from_value::<Config>(entry.canonical.clone()).expect("config"))
+        }
+
+        /// Forgets our own writes, as if the settle window had passed.
+        fn settle(&mut self) {
+            self.rig.worker.recently_written.clear();
+        }
+    }
+
+    /// The user pins `extra` on the task manager of `panel`.
+    fn pin(sim: &Fake, panel: u32, extra: &str) {
+        sim.edit(tw(panel), |c| {
+            let mut l = launchers(c);
+            l.push(extra.to_string());
+            set_launchers(c, &l);
+        });
+    }
+
+    // ---- start-up ----
 
     #[test]
-    fn auto_sync_on_and_differs_syncs_at_start() {
-        let sim = dirty_sim();
-        let out = run(&sim, true, &[]);
-        assert_eq!(sim.0.borrow().log, ["status", "sync", "status"]);
+    fn first_start_adopts_agreeing_panels_without_writing() {
+        let sim = Fake::with_world(world());
+        let mut opts = Opts::new(true);
+        opts.snapshot = Snapshot::default();
+        let out = go(&sim, opts, &[]);
+        assert_eq!(sim.count("sync"), 0);
         assert_eq!(out.auto_sync_events(), [true]);
+        let last = out.snapshots.last().expect("snapshot saved");
+        assert!(!last.pending());
+        assert_eq!(last.type_entry(TASKS).map(|e| e.members.len()), Some(3));
+        assert_eq!(last.type_entry(TRAY).map(|e| e.members.len()), Some(3));
+        // the first status was read against the legacy master, so it is read again against
+        // the new snapshot and that is what the table shows
+        assert_eq!(sim.count("status"), 2);
         let statuses = out.statuses();
         assert_eq!(statuses.len(), 1);
         assert!(statuses[0].0.is_all_in_sync());
-        assert!(statuses[0].1.is_some(), "last_sync is set after a sync");
+        assert!(
+            statuses[0]
+                .0
+                .results
+                .iter()
+                .all(|w| w.status == Status::InSync)
+        );
     }
 
     #[test]
-    fn auto_sync_off_only_reports_status() {
-        let sim = dirty_sim();
-        let out = run(&sim, false, &[Msg::ConfigChanged]);
-        assert_eq!(sim.0.borrow().count("sync"), 0);
-        let statuses = out.statuses();
+    fn first_start_lets_the_primary_win_once() {
+        let sim = Fake::with_world(world());
+        pin(&sim, 104, "applications:own.desktop");
+        let mut opts = Opts::new(true);
+        opts.snapshot = Snapshot::default();
+        let out = go(&sim, opts, &[]);
+        assert_eq!(sim.count("sync"), 1);
+        assert_eq!(sim.launchers(104), strs(&BASE_L));
+        assert!(sim.is_uniform(TASKS));
+        assert!(out.statuses().iter().all(|(r, _)| r.is_all_in_sync()));
+        assert!(!out.snapshots.last().expect("saved").pending());
+        assert!(
+            out.statuses()[0].1.is_some(),
+            "last_sync is set after a sync"
+        );
+    }
+
+    #[test]
+    fn pending_snapshot_at_start_is_recovered_from_the_canonical_config() {
+        // The app died after writing 104 (the user's pin) but before 179 and 79.
+        let new = with(&BASE_L, "applications:new.desktop");
+        let sim = Fake::with_world(world());
+        pin(&sim, 104, "applications:new.desktop");
+        let mut snapshot = agreed();
+        let mut canonical = tasks(&BASE_L);
+        set_launchers(&mut canonical, &new);
+        snapshot.set_type(
+            TASKS,
+            serde_json::to_value(canonical).expect("serialises"),
+            vec![1079, 1104, 1179],
+        );
+        snapshot.set_pending(true);
+        let mut opts = Opts::new(true);
+        opts.snapshot = snapshot;
+        let out = go(&sim, opts, &[]);
+        assert_eq!(sim.count("sync"), 1);
+        assert!(sim.is_uniform(TASKS));
+        assert_eq!(sim.launchers(179), new);
+        assert_eq!(sim.launchers(79), new);
+        assert!(out.errors().is_empty());
+        assert!(notices_none(&out.events), "a recovery is no conflict");
+        let last = out.snapshots.last().expect("saved");
+        assert!(!last.pending(), "pending is cleared once verified");
+    }
+
+    fn notices_none(events: &[AppEvent]) -> bool {
+        notices(events).iter().all(Option::is_none)
+    }
+
+    #[test]
+    fn pending_snapshot_is_cleared_when_everything_already_matches() {
+        let sim = Fake::with_world(world());
+        let mut snapshot = agreed();
+        snapshot.set_pending(true);
+        let mut opts = Opts::new(true);
+        opts.snapshot = snapshot;
+        let out = go(&sim, opts, &[]);
+        assert_eq!(sim.count("sync"), 0);
+        assert!(!out.snapshots.last().expect("saved").pending());
+    }
+
+    // ---- changes on any monitor ----
+
+    #[test]
+    fn pin_on_a_secondary_monitor_becomes_the_source() {
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(true));
+        assert_eq!(sim.count("sync"), 0);
+        pin(&sim, 104, "applications:new.desktop");
+        steps.send(Msg::ConfigChanged);
+
+        let new = with(&BASE_L, "applications:new.desktop");
+        assert_eq!(sim.count("sync"), 1);
+        assert_eq!(sim.launchers(179), new);
+        assert_eq!(sim.launchers(79), new);
+        assert_eq!(sim.launchers(104), new);
+        assert_eq!(sim.0.borrow().writes.len(), 2, "only the other two panels");
+        assert_eq!(steps.canonical_launchers(), new);
+        assert!(!steps.snapshot().pending());
+
+        // write-ahead: the snapshot was saved as pending with the new config before the
+        // write, and committed afterwards
+        let saved = steps.rig.snapshots.borrow();
+        assert_eq!(saved.len(), 2);
+        assert!(saved[0].pending() && !saved[1].pending());
+        assert_eq!(saved[0].type_entry(TASKS), saved[1].type_entry(TASKS));
+
+        let events = steps.events();
+        assert_eq!(sources(&events), [Some((104, 1))]);
+        assert_eq!(notices(&events), [None]);
+        let last = statuses(&events).pop().expect("status");
+        assert!(last.0.is_all_in_sync());
+        assert!(last.1.is_some());
+    }
+
+    #[test]
+    fn one_sync_call_serves_all_types() {
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(true));
+        pin(&sim, 104, "applications:new.desktop");
+        sim.edit(yw(79), |c| {
+            c.vals.insert(
+                "extraItems".into(),
+                entry(true, true, &["org.kde.plasma.a", "org.kde.plasma.b", "obs"]),
+            );
+        });
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("sync"), 1);
+        assert!(sim.is_uniform(TASKS) && sim.is_uniform(TRAY));
+        let sim = sim.0.borrow();
+        let (_, input) = sim
+            .inputs
+            .iter()
+            .find(|(mode, _)| *mode == Mode::Sync)
+            .expect("one sync");
+        let desired = input.desired.as_ref().expect("desired");
+        assert_eq!(
+            desired.keys().map(String::as_str).collect::<Vec<_>>(),
+            [TASKS, TRAY]
+        );
+        let expect = input.expect.as_ref().expect("expect");
+        assert!(expect.contains_key(&tw(104)) && expect.contains_key(&yw(79)));
+        assert_eq!(input.targets.as_deref(), Some(&[79, 104, 179][..]));
+    }
+
+    #[test]
+    fn reorder_on_a_secondary_monitor_propagates_in_that_order() {
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(true));
+        let reordered = strs(&[BASE_L[2], BASE_L[0], BASE_L[1]]);
+        sim.edit(tw(79), |c| set_launchers(c, &reordered));
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("sync"), 1);
+        assert_eq!(sim.launchers(179), reordered);
+        assert_eq!(sim.launchers(104), reordered);
+        assert_eq!(steps.canonical_launchers(), reordered);
+        assert_eq!(sources(&steps.events()), [Some((79, 2))]);
+        // a single call, no waiting step in between
+        let s = sim.0.borrow();
+        let modes: Vec<Mode> = s.inputs.iter().map(|(m, _)| *m).collect();
+        assert_eq!(
+            modes,
+            [Mode::Status, Mode::Status, Mode::Sync, Mode::Status]
+        );
+    }
+
+    #[test]
+    fn own_write_does_not_trigger_a_second_sync() {
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(true));
+        pin(&sim, 104, "applications:new.desktop");
+        steps.send(Msg::ConfigChanged);
+        // the watcher reports our own write (twice)
+        steps.send(Msg::ConfigChanged);
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("sync"), 1);
+        assert!(
+            statuses(&steps.events())
+                .iter()
+                .all(|(r, _)| r.is_all_in_sync())
+        );
+    }
+
+    #[test]
+    fn conflicting_changes_emit_a_notice() {
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(true));
+        pin(&sim, 104, "applications:one.desktop");
+        pin(&sim, 79, "applications:two.desktop");
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("sync"), 1);
+        let events = steps.events();
+        let notice = notices(&events)
+            .into_iter()
+            .flatten()
+            .next()
+            .expect("a notice");
+        assert!(notice.contains("Konflikt"), "{notice}");
+        assert!(notice.contains("Panel 79"), "{notice}");
+        // lowest screen among the changed panels wins
+        assert_eq!(sim.launchers(79), with(&BASE_L, "applications:one.desktop"));
+        assert!(sim.is_uniform(TASKS));
+    }
+
+    #[test]
+    fn changes_to_different_types_on_different_monitors_both_survive() {
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(true));
+        pin(&sim, 104, "applications:new.desktop");
+        sim.edit(yw(79), |c| {
+            c.vals.insert(
+                "extraItems".into(),
+                entry(true, true, &["org.kde.plasma.a", "obs"]),
+            );
+        });
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(
+            sim.launchers(179),
+            with(&BASE_L, "applications:new.desktop")
+        );
+        let extra = sim.config(yw(179)).canon();
+        assert_eq!(extra.0["extraItems"], strs(&["obs", "org.kde.plasma.a"]),);
+    }
+
+    // ---- compare-and-swap ----
+
+    #[test]
+    fn stale_write_is_planned_again() {
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(true));
+        pin(&sim, 104, "applications:one.desktop");
+        // while we write, the user changes panel 79 too
+        sim.0.borrow_mut().race = Some((
+            Rc::new(|widgets: &mut Vec<FakeWidget>| {
+                let w = widgets.iter_mut().find(|w| w.widget == tw(79)).expect("79");
+                let mut l = launchers(&w.config);
+                l.push("applications:two.desktop".into());
+                set_launchers(&mut w.config, &l);
+            }),
+            false,
+        ));
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("sync"), 2, "planned again after the stale result");
+        assert!(sim.is_uniform(TASKS));
+        assert_eq!(sim.launchers(79), with(&BASE_L, "applications:one.desktop"));
+        assert!(!steps.snapshot().pending());
+        assert!(errors(&steps.events()).is_empty());
+        let events = steps.events();
+        assert_eq!(
+            statuses(&events).len(),
+            2,
+            "one status for the start, one for the whole check"
+        );
+    }
+
+    #[test]
+    fn stale_retries_are_limited_and_roll_the_snapshot_back() {
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(true));
+        let before = steps.snapshot().clone();
+        pin(&sim, 104, "applications:one.desktop");
+        let n = Rc::new(Cell::new(0));
+        sim.0.borrow_mut().race = Some((
+            Rc::new(move |widgets: &mut Vec<FakeWidget>| {
+                n.set(n.get() + 1);
+                let w = widgets.iter_mut().find(|w| w.widget == tw(79)).expect("79");
+                let mut l = launchers(&w.config);
+                l.push(format!("applications:other{}.desktop", n.get()));
+                set_launchers(&mut w.config, &l);
+            }),
+            true,
+        ));
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("sync"), 3, "the first try and two retries");
+        assert!(
+            errors(&steps.events())
+                .iter()
+                .any(|e| e.contains("kept changing"))
+        );
+        assert_eq!(steps.snapshot(), &before, "nothing was committed");
+        assert_eq!(statuses(&steps.events()).len(), 2);
+    }
+
+    // ---- switches ----
+
+    #[test]
+    fn auto_sync_off_plans_for_display_but_never_writes() {
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(false));
+        pin(&sim, 104, "applications:new.desktop");
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("sync"), 0);
+        assert!(
+            steps.rig.snapshots.borrow().is_empty(),
+            "snapshot untouched"
+        );
+        let events = steps.events();
+        let statuses = statuses(&events);
         assert_eq!(
             statuses.len(),
             2,
             "initial status and one per config change"
         );
-        assert!(statuses.iter().all(|(r, t)| r.needs_sync() && t.is_none()));
-        assert_eq!(out.auto_sync_events(), [false]);
-    }
-
-    #[test]
-    fn config_change_with_auto_sync_syncs() {
-        let sim = Fake::default();
-        sim.0.borrow_mut().dirty_at_status_call = Some(2);
-        let out = run(&sim, true, &[Msg::ConfigChanged]);
-        assert_eq!(sim.0.borrow().log, ["status", "status", "sync", "status"]);
-        let statuses = out.statuses();
-        assert_eq!(statuses.len(), 2);
-        assert!(statuses.iter().all(|(r, _)| r.is_all_in_sync()));
+        assert!(statuses[1].0.needs_sync() && statuses[1].1.is_none());
+        assert_eq!(
+            sources(&events),
+            [Some((104, 1))],
+            "the planner's source is shown"
+        );
+        assert_ne!(sim.launchers(179), sim.launchers(104));
     }
 
     #[test]
     fn sync_now_syncs_even_with_auto_sync_off() {
-        let sim = Fake::default();
-        let out = run(&sim, false, &[Msg::SyncNow]);
-        assert_eq!(sim.0.borrow().count("sync"), 1);
-        let statuses = out.statuses();
-        assert!(statuses.last().is_some_and(|(_, t)| t.is_some()));
-    }
-
-    #[test]
-    fn own_write_does_not_trigger_a_second_sync() {
-        let sim = dirty_sim();
-        // the watcher reports our own write (twice) after the sync
-        let out = run(&sim, true, &[Msg::ConfigChanged, Msg::ConfigChanged]);
-        assert_eq!(sim.0.borrow().count("sync"), 1);
-        assert!(out.statuses().iter().all(|(r, _)| r.is_all_in_sync()));
-        assert_eq!(out.statuses().len(), 3);
-    }
-
-    #[test]
-    fn retries_while_plasmashell_is_not_running() {
-        let sim = Fake::default();
-        sim.0.borrow_mut().fail_next = [PlasmaError::NotRunning, PlasmaError::NotRunning].into();
-        let out = run_until(&sim, true, &[], 1);
-        assert_eq!(sim.0.borrow().count("status"), 3);
-        assert_eq!(out.errors().len(), 1, "same error is reported once");
-        assert!(out.errors()[0].contains("not running"));
-        assert_eq!(out.statuses().len(), 1);
-    }
-
-    #[test]
-    fn retries_when_connecting_fails() {
-        let sim = Fake::default();
-        sim.0.borrow_mut().connect_fail = [PlasmaError::NotRunning, PlasmaError::NotRunning].into();
-        let out = run_until(&sim, true, &[], 1);
-        assert_eq!(sim.0.borrow().connects, 3);
-        assert_eq!(out.statuses().len(), 1);
-    }
-
-    #[test]
-    fn reconnects_after_a_connection_error() {
-        let sim = Fake::default();
-        sim.0.borrow_mut().fail_next = [PlasmaError::Connection(zbus::Error::InvalidReply)].into();
-        let out = run_until(&sim, true, &[], 1);
-        assert_eq!(sim.0.borrow().connects, 2);
-        assert_eq!(out.statuses().len(), 1);
-    }
-
-    #[test]
-    fn script_error_at_start_is_retried_but_not_later() {
-        // plasmashell may answer before its panels exist: retried during start-up
-        let sim = Fake::default();
-        sim.0.borrow_mut().fail_next =
-            [PlasmaError::Script("no panel on screen 0 (primary)".into())].into();
-        let out = run_until(&sim, true, &[], 1);
-        assert_eq!(sim.0.borrow().count("status"), 2);
-        assert_eq!(out.statuses().len(), 1);
-
-        // an error that cannot heal by waiting is reported once, not retried
-        let sim = Fake::default();
-        let parse_err = Report::parse("x").expect_err("invalid json");
-        sim.0.borrow_mut().fail_next = [parse_err].into();
-        let out = run_until(&sim, true, &[Msg::ConfigChanged], 1);
-        assert_eq!(
-            sim.0.borrow().count("status"),
-            2,
-            "no retry of a parse error"
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(false));
+        pin(&sim, 79, "applications:new.desktop");
+        steps.send(Msg::SyncNow);
+        assert_eq!(sim.count("sync"), 1);
+        assert!(sim.is_uniform(TASKS));
+        assert!(
+            statuses(&steps.events())
+                .last()
+                .is_some_and(|(_, t)| t.is_some())
         );
-        assert_eq!(out.errors().len(), 1);
-        assert_eq!(out.statuses().len(), 1, "later messages still work");
     }
 
     #[test]
-    fn shutdown_interrupts_the_backoff() {
-        let sim = Fake::default();
-        sim.0.borrow_mut().connect_fail = std::iter::repeat_with(|| PlasmaError::NotRunning)
-            .take(100)
-            .collect();
-        let timing = Timing {
-            backoff: vec![Duration::from_secs(30)],
-        };
-        let started = Instant::now();
-        let out = run_with(&sim, true, &[], timing);
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(sim.0.borrow().connects, 1);
-        assert_eq!(out.errors().len(), 1);
+    fn sync_now_with_nothing_to_do_writes_nothing() {
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(true));
+        steps.send(Msg::SyncNow);
+        assert_eq!(sim.count("sync"), 0);
     }
 
     #[test]
     fn set_auto_sync_persists_and_syncs_when_enabled() {
-        let sim = dirty_sim();
+        let sim = Fake::with_world(world());
+        pin(&sim, 104, "applications:new.desktop");
         let out = run(&sim, false, &[Msg::SetAutoSync(true)]);
         assert_eq!(out.saved, [true]);
         assert_eq!(out.auto_sync_events(), [false, true]);
-        assert_eq!(sim.0.borrow().count("sync"), 1);
+        assert_eq!(
+            sim.count("sync"),
+            1,
+            "the change made while off is picked up"
+        );
         assert!(
             out.statuses()
                 .last()
@@ -769,8 +1677,31 @@ mod tests {
     }
 
     #[test]
+    fn disabling_auto_sync_persists_and_stops_syncing() {
+        let sim = Fake::with_world(world());
+        pin(&sim, 104, "applications:new.desktop");
+        let out = run(&sim, true, &[Msg::SetAutoSync(false), Msg::ConfigChanged]);
+        assert_eq!(out.saved, [false]);
+        assert_eq!(out.auto_sync_events(), [true, false]);
+        assert_eq!(sim.count("sync"), 1, "only the start-up sync");
+        // setting the same value again does not write the state file again
+        let out = run(&sim, false, &[Msg::SetAutoSync(false)]);
+        assert!(out.saved.is_empty());
+    }
+
+    #[test]
+    fn state_save_failure_is_reported() {
+        let sim = Fake::with_world(world());
+        let mut opts = Opts::new(true);
+        opts.save_state = Rc::new(|_| Err(io::Error::other("disk full")));
+        let out = go(&sim, opts, &[Msg::SetAutoSync(false)]);
+        assert!(out.errors().iter().any(|e| e.contains("disk full")));
+        assert_eq!(out.auto_sync_events(), [true, false], "state still applies");
+    }
+
+    #[test]
     fn set_source_mode_persists_and_echoes() {
-        let sim = Fake::default();
+        let sim = Fake::with_world(world());
         let out = run(
             &sim,
             true,
@@ -795,90 +1726,158 @@ mod tests {
     }
 
     #[test]
-    fn disabling_auto_sync_persists_and_does_not_sync() {
-        let sim = dirty_sim();
-        let out = run(&sim, true, &[Msg::SetAutoSync(false), Msg::ConfigChanged]);
-        assert_eq!(out.saved, [false]);
-        assert_eq!(out.auto_sync_events(), [true, false]);
-        assert_eq!(sim.0.borrow().count("sync"), 1, "only the start-up sync");
-        // setting the same value again does not write the state file again
-        let out = run(&sim, false, &[Msg::SetAutoSync(false)]);
-        assert!(out.saved.is_empty());
+    fn primary_mode_makes_the_primary_win() {
+        let sim = Fake::with_world(world());
+        let mut opts = Opts::new(true);
+        opts.mode = SourceMode::Primary;
+        let mut steps = Steps::started(sim.clone(), opts);
+        pin(&sim, 104, "applications:new.desktop");
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("sync"), 1);
+        assert_eq!(
+            sim.launchers(104),
+            strs(&BASE_L),
+            "104 is reset to the primary"
+        );
+        assert_eq!(sim.launchers(79), strs(&BASE_L));
+        // a change on the primary spreads
+        pin(&sim, 179, "applications:mine.desktop");
+        steps.settle();
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(
+            sim.launchers(104),
+            with(&BASE_L, "applications:mine.desktop")
+        );
+        assert!(sim.is_uniform(TASKS));
     }
 
     #[test]
-    fn state_save_failure_is_reported() {
-        let sim = Fake::default();
-        let out = run_full(&sim, true, &[Msg::SetAutoSync(false)], fast(), None, |_| {
-            Err(io::Error::other("disk full"))
-        });
-        assert!(out.errors().iter().any(|e| e.contains("disk full")));
-        assert_eq!(out.auto_sync_events(), [true, false], "state still applies");
+    fn switching_to_primary_mode_syncs_to_the_primary() {
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(true));
+        sim.0.borrow_mut().widgets.retain(|w| w.panel != 79);
+        pin(&sim, 104, "applications:new.desktop");
+        steps.send(Msg::SetSourceMode(SourceMode::Primary));
+        assert_eq!(sim.launchers(104), strs(&BASE_L));
+    }
+
+    // ---- robustness ----
+
+    #[test]
+    fn retries_while_plasmashell_is_not_running() {
+        let sim = Fake::with_world(world());
+        sim.0.borrow_mut().fail_next = [PlasmaError::NotRunning, PlasmaError::NotRunning].into();
+        let out = run_until(&sim, true, &[], 1);
+        assert_eq!(sim.count("status"), 3);
+        assert_eq!(out.errors().len(), 1, "same error is reported once");
+        assert!(out.errors()[0].contains("not running"));
+        assert_eq!(out.statuses().len(), 1);
     }
 
     #[test]
-    fn pure_reorder_needs_no_pause_and_no_extra_step() {
-        let sim = dirty_sim();
+    fn retries_when_connecting_fails() {
+        let sim = Fake::with_world(world());
+        sim.0.borrow_mut().connect_fail = [PlasmaError::NotRunning, PlasmaError::NotRunning].into();
+        let out = run_until(&sim, true, &[], 1);
+        assert_eq!(sim.0.borrow().connects, 3);
+        assert_eq!(out.statuses().len(), 1);
+    }
+
+    #[test]
+    fn reconnects_after_a_connection_error() {
+        let sim = Fake::with_world(world());
+        sim.0.borrow_mut().fail_next = [PlasmaError::Connection(zbus::Error::InvalidReply)].into();
+        let out = run_until(&sim, true, &[], 1);
+        assert_eq!(sim.0.borrow().connects, 2);
+        assert_eq!(out.statuses().len(), 1);
+    }
+
+    #[test]
+    fn script_error_at_start_is_retried_but_not_later() {
+        // plasmashell may answer before its panels exist: retried during start-up
+        let sim = Fake::with_world(world());
+        sim.0.borrow_mut().fail_next =
+            [PlasmaError::Script("no panel on screen 0 (primary)".into())].into();
+        let out = run_until(&sim, true, &[], 1);
+        assert_eq!(sim.count("status"), 2);
+        assert_eq!(out.statuses().len(), 1);
+
+        // an error that cannot heal by waiting is reported once, not retried
+        let sim = Fake::with_world(world());
+        let parse_err = Report::parse("x").expect_err("invalid json");
+        sim.0.borrow_mut().fail_next = [parse_err].into();
+        let out = run_until(&sim, true, &[Msg::ConfigChanged], 1);
+        assert_eq!(sim.count("status"), 2, "no retry of a parse error");
+        assert_eq!(out.errors().len(), 1);
+        assert_eq!(out.statuses().len(), 1, "later messages still work");
+    }
+
+    #[test]
+    fn shutdown_interrupts_the_backoff() {
+        let sim = Fake::with_world(world());
+        sim.0.borrow_mut().connect_fail = std::iter::repeat_with(|| PlasmaError::NotRunning)
+            .take(100)
+            .collect();
+        let mut opts = Opts::new(true);
+        opts.timing = Timing {
+            backoff: vec![Duration::from_secs(30)],
+        };
         let started = Instant::now();
-        let out = run(&sim, true, &[]);
+        let out = go(&sim, opts, &[]);
         assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(sim.0.borrow().log, ["status", "sync", "status"]);
-        assert!(out.statuses().iter().all(|(r, _)| r.is_all_in_sync()));
+        assert_eq!(sim.0.borrow().connects, 1);
+        assert_eq!(out.errors().len(), 1);
     }
 
     #[test]
     fn gives_up_on_a_sync_that_never_converges() {
-        let sim = dirty_sim();
+        let sim = Fake::with_world(world());
         sim.0.borrow_mut().stuck = true;
+        pin(&sim, 104, "applications:new.desktop");
         let events = vec![Msg::ConfigChanged; 6];
         let out = run(&sim, true, &events);
-        assert_eq!(sim.0.borrow().count("sync"), MAX_STUCK_SYNCS as usize);
+        assert_eq!(sim.count("sync"), MAX_STUCK_SYNCS as usize);
         assert!(out.errors().iter().any(|e| e.contains("does not converge")));
 
         // an explicit "sync now" still tries again
-        let sim = dirty_sim();
+        let sim = Fake::with_world(world());
         sim.0.borrow_mut().stuck = true;
+        pin(&sim, 104, "applications:new.desktop");
         let mut events = vec![Msg::ConfigChanged; 4];
         events.push(Msg::SyncNow);
         run(&sim, true, &events);
-        assert_eq!(sim.0.borrow().count("sync"), MAX_STUCK_SYNCS as usize + 1);
+        assert_eq!(sim.count("sync"), MAX_STUCK_SYNCS as usize + 1);
     }
 
-    /// Every write call gets the master's config of the status call before it as DESIRED,
-    /// and nothing else (no EXPECT/TARGETS yet).
     #[test]
-    fn writes_get_the_master_config_as_desired_state() {
-        let sim = dirty_sim();
-        sim.0.borrow_mut().v2 = true;
-        let expected = parse(LIVE_V2).desired_from_master();
-        assert_eq!(expected.len(), 2);
-        run_until(&sim, true, &[], 1);
-        let sim = sim.0.borrow();
-        let writes: Vec<_> = sim
-            .inputs
-            .iter()
-            .filter(|(mode, _)| *mode != Mode::Status)
-            .collect();
-        assert_eq!(writes.len(), 1, "a single sync call");
-        for (mode, input) in writes {
-            assert_eq!(*mode, Mode::Sync);
-            assert_eq!(input.desired.as_ref(), Some(&expected));
-            assert!(input.expect.is_none() && input.targets.is_none());
-        }
-        assert!(
-            sim.inputs
-                .iter()
-                .filter(|(mode, _)| *mode == Mode::Status)
-                .all(|(_, input)| *input == ScriptInput::default()),
-            "status calls stay legacy"
+    fn status_calls_follow_the_snapshot() {
+        // with a snapshot the status is read against its canonical configs, without one against
+        // the legacy master
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::new(sim.clone(), Opts::new(true));
+        assert!(steps.rig.worker.start().is_ok());
+        let inputs = sim.0.borrow().inputs.clone();
+        let desired = inputs[0].1.desired.as_ref().expect("desired mode");
+        assert_eq!(
+            desired.keys().map(String::as_str).collect::<Vec<_>>(),
+            [TASKS, TRAY]
         );
-    }
+        assert!(
+            inputs
+                .iter()
+                .all(|(m, i)| *m != Mode::Status || i.desired.is_some())
+        );
+        assert!(
+            inputs
+                .iter()
+                .all(|(_, i)| i.expect.is_none() && i.targets.is_none())
+        );
 
-    #[test]
-    fn sync_now_reads_the_status_first() {
-        let sim = Fake::default();
-        run(&sim, false, &[Msg::SyncNow]);
-        assert_eq!(sim.0.borrow().log, ["status", "status", "sync", "status"]);
+        let sim = Fake::with_world(world());
+        let mut opts = Opts::new(true);
+        opts.snapshot = Snapshot::default();
+        let _ = Steps::started(sim.clone(), opts);
+        assert_eq!(sim.0.borrow().inputs[0].1, ScriptInput::default());
     }
 
     #[test]
@@ -895,7 +1894,8 @@ mod tests {
 
     #[test]
     fn sync_once_syncs_once_then_reports() {
-        let sim = dirty_sim();
+        let sim = Fake::with_world(world());
+        pin(&sim, 104, "applications:new.desktop");
         let report = sync_once(&sim).expect("syncs");
         assert!(report.is_all_in_sync());
         assert_eq!(
