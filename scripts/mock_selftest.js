@@ -104,12 +104,11 @@ leg.panels[1].widgets[0].config.launchers = baseL.slice().reverse();   // raw st
 p = run(leg, MODE("sync"));
 assert.deepStrictEqual(p.writes.filter(x => x.id === 21).map(x => x.key), ["launchers", "launchers", "showOnlyMinimized", "showOnlyMinimized"]);
 assert.deepStrictEqual(p.store[21].launchers, baseL);
-// status never writes; the deprecated prepare_reorder mode is a no-op
-for (const m of ["status", "prepare_reorder"]) {
-    p = run(re, MODE(m) + "\n" + D);
-    assert.strictEqual(p.writes.length, 0, m + " writes nothing");
-    assert.ok(!find(p.result, 20, ICON).reorderOnlyKeys);
-}
+// status never writes; the old prepare_reorder mode is gone
+p = run(re, MODE("status") + "\n" + D);
+assert.strictEqual(p.writes.length, 0, "status writes nothing");
+assert.ok(!find(p.result, 20, ICON).reorderOnlyKeys);
+assert.throws(() => run(re, MODE("prepare_reorder") + "\n" + D), /MODE must be/);
 
 // legacy callers: no DESIRED, no changes in behaviour
 r = run(scenario(), MODE("status")).result;

@@ -1,19 +1,18 @@
 // kdetaskbarsync: status / sync of widget [General] config between Plasma panels.
 // Embedded via include_str! by the Rust app; the caller prepends literal lines (all but MODE optional):
-//   var MODE = "status";  or  "sync";  or  "prepare_reorder";
+//   var MODE = "status";  or  "sync";
 //   var DESIRED = { "<widget plugin id>": { keys: [..], vals: { k: { list, set, v } } }, ... };   what every participant must look like
 //   var EXPECT  = { "<widget id>": "<fp>" };   compare-and-swap: a widget whose current fp differs is not written, result has stale: true
 //   var TARGETS = [ <panel id>, ... ];         writes are restricted to these panels (others are only read)
 // Without DESIRED (legacy): the first screen-0 panel with a watched widget is the master; only panels on screens > 0 are compared/written.
 // With DESIRED: statuses are relative to DESIRED (types without an entry: "no_baseline"); every widget of those types on every panel with
 // screen >= 0 (including screen 0) is a participant and is written when its canonical form (see canonOf) differs.
-// Pure reorders of "launchers" (same entries, other order) are applied live in "sync" (see liveReorder); "prepare_reorder" is a
-// deprecated no-op kept so older callers still work (it writes nothing and reports nothing).
+// Pure reorders of "launchers" (same entries, other order) are applied live in "sync" (see liveReorder).
 // Every widget result also carries "config" (typed [General] map), "canon" (canonical comparison form) and "fp" (fingerprint of canon).
 // Prints exactly one JSON object.  Wrapped in an IIFE so nothing leaks into plasmashell's global scope.
 (function () {
     var mode = (typeof MODE === "undefined") ? "status" : MODE;
-    if (mode !== "status" && mode !== "sync" && mode !== "prepare_reorder") throw new Error("MODE must be 'status', 'sync' or 'prepare_reorder', got " + mode);
+    if (mode !== "status" && mode !== "sync") throw new Error("MODE must be 'status' or 'sync', got " + mode);
     var desired = (typeof DESIRED === "undefined") ? null : DESIRED;
     var expect = (typeof EXPECT === "undefined") ? null : EXPECT;
     var targets = (typeof TARGETS === "undefined") ? null : TARGETS;
