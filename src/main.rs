@@ -13,6 +13,9 @@ mod config;
 mod fsutil;
 mod icons;
 mod instance;
+#[cfg_attr(not(test), allow(dead_code))]
+// pure planner, wired into the sync loop in a later step
+mod planner;
 mod plasma;
 mod snapshot;
 mod state;
