@@ -40,6 +40,12 @@ Zwei Panels wurden unterschiedlich geändert:
 
 Später optional: 3-Wege-Merge, Konflikt-Buttons, Backup.
 
+### Auflösung pro Key (Planner)
+
+- Set-Listen (Tray): 3-Wege-Merge gegen den Snapshot. Hinzufügen und Entfernen bleiben erhalten, nie ein Konflikt.
+- Geordnete Listen und Scalars: Hat nur ein Panel geändert, wird es übernommen. Sonst gewinnt der Hauptmonitor, mit Hinweis.
+- `force_source` für spätere Buttons „von Panel X übernehmen“.
+
 ## Erster Start / kein Snapshot
 
 - Alle Panels gleich: Stand übernehmen.
@@ -48,14 +54,19 @@ Später optional: 3-Wege-Merge, Konflikt-Buttons, Backup.
 ## Echo eigener Writes
 
 - Snapshot erst nach **verifiziertem** Sync aktualisieren.
-- Kürzlich beschriebene Ziele (~3 s) sind keine Quelle.
+- Kürzlich beschriebene Ziele (~3 s) sind keine Quelle: In-Memory `last_seen`/`last_synced` mit ~3 s Settle-Fenster gegen Echos.
 - **Write-ahead `pending`:** Bricht die App während eines Reorders ab, erscheint das beim nächsten Start nicht als Konflikt.
 - **Flip-Flop-Schutz:** Wechselt die Quelle ≥4× in 30 s, stoppt der Auto-Sync für diesen Typ.
 
 ## Trigger und Latenz
 
 - Plasma speichert Änderungen aus der Oberfläche laut Quellcode verzögert (`Corona::requestConfigSync`, bis ~10 s). Unsere Script-Writes landen dagegen in 20–30 ms.
-- Für Echtzeit ggf. zusätzlich leichtes Polling des In-Memory-Stands per `evaluateScript` (wird gemessen).
+- inotify bleibt als Sicherheitsnetz.
+- Zusätzlich ein leichter **Poll-Tick** im Worker (`recv_timeout`, Default ~750 ms, State-Key `poll_ms`, 0 = aus) mit eigenem Script-Modus `fp`: nur Fingerprints je Widget, Ziel < 5 ms, weil `evaluateScript` auf dem GUI-Thread von plasmashell läuft.
+- Adaptive Drosselung auf ≤ ~2 % Laufzeitanteil.
+- Nur bei geänderten Fingerprints folgt die volle Status-Abfrage.
+- Latenz App-Anteil: ~0,5 s im Schnitt, ~0,9 s worst case.
+- **Gate:** Ein Spike misst zuerst, ob eine Änderung aus der Oberfläche sofort im Speicher sichtbar ist. Sonst trägt das Polling nicht.
 - Debounce von 300 ms auf ~110 ms senken.
 - Latenzbudget App-Anteil: ~300 ms.
 
@@ -73,13 +84,16 @@ Austauschbare `ReorderStrategy`: Rust liefert eine Schrittliste, JS hat eine Str
 
 ## Normalisierung der Launcher
 
-- Einträge können ein Activity-Präfix `[uuids]\n` tragen.
-- `?iconData=`-Query ignorieren.
-- `file:///…/X.desktop` und `applications:X.desktop` gelten als gleich.
-- `preferred://` bleibt wörtlich.
-- Geschrieben wird die Quelle als Rohstrings.
+Normalisiert wird **nur für den Vergleich** (canon/fp/diff):
+- Activity-Präfix `[uuids]\n` mit sortierten UUIDs
+- `?iconData=` entfernen
+- `file:///…/X.desktop` wird zu `applications:X.desktop`
+- `preferred://` bleibt wörtlich
+
+Geschrieben werden immer die Rohstrings der Quelle.
 
 ## Tray
 
-- `knownItems` pflegt Plasma selbst (später eventuell Union-Policy).
+- Verglichen werden `extraItems`, `hiddenItems`, `shownItems`, `disabledStatusNotifiers` (ggf. `iconOrder`/`manualIconOrder`).
+- `knownItems` wird nicht verglichen, das pflegt Plasma selbst (später eventuell Union-Policy).
 - Tray-Unter-Applets sind nicht klonbar.

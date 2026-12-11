@@ -147,6 +147,10 @@ Details: [docs/phase0-findings.md](docs/phase0-findings.md)
 
 ### Phase 4 – Jeder Monitor als Quelle & Echtzeit-Umsortieren
 Design: [docs/multi-source.md](docs/multi-source.md)
+- [ ] Spike Trigger-Latenz: ist eine UI-Änderung sofort im Speicher sichtbar (Gate fürs Polling)?
+- [ ] Normalisierung für den Vergleich (Activity-Präfix, `iconData`, `file:///`)
+- [ ] Script-Modus `fp` (nur Fingerprints, < 5 ms)
+- [ ] Poll-Tick im Worker (`poll_ms`, adaptive Drosselung)
 - [ ] `sync.js` v2: `config`/`canon`/`fp`, `DESIRED`/`EXPECT`/`TARGETS`
 - [ ] `config.rs`
 - [ ] `snapshot.rs`
