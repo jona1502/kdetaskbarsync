@@ -606,7 +606,10 @@ mod tests {
                     None => Ok(connect_sim.clone()),
                 }
             },
-            State { auto_sync },
+            State {
+                auto_sync,
+                ..State::default()
+            },
             move |s| {
                 sv.borrow_mut().push(s.auto_sync);
                 save_result(s)
