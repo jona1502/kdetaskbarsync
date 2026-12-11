@@ -372,9 +372,472 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plasma::Status;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const LIVE: &str = include_str!("../tests/fixtures/status_live.json");
+    const MIXED: &str = include_str!("../tests/fixtures/sync_mixed.json");
+
+    fn parse(json: &str) -> Report {
+        Report::parse(json).expect("fixture parses")
+    }
+
+    /// A report where panel 104's taskbar differs in `launchers`.
+    fn differs_report() -> Report {
+        let mut r = parse(LIVE);
+        let w = &mut r.results[2];
+        assert_eq!(w.panel, 104);
+        w.status = Status::Differs;
+        w.diff_keys = Some(vec!["launchers".into()]);
+        r
+    }
+
+    /// What `prepare_reorder` returns when it wrote something (taken from the sync fixture).
+    fn touched_report() -> Report {
+        let r = parse(MIXED);
+        assert!(r.has_reorder_only());
+        r
+    }
+
+    /// Fake plasmashell: `dirty` means panel 104 differs; `sync` cleans it.
+    #[derive(Default)]
+    struct Sim {
+        log: Vec<&'static str>,
+        dirty: bool,
+        /// The difference is a pure reorder: `prepare_reorder` touches something.
+        reorder: bool,
+        /// A sync that never fixes anything.
+        stuck: bool,
+        /// Errors returned by the next calls, in order.
+        fail_next: VecDeque<PlasmaError>,
+        /// Errors returned by the next connection attempts, in order.
+        connect_fail: VecDeque<PlasmaError>,
+        connects: u32,
+        /// Plasma becomes dirty (someone edited the master) at this status call, 1-based.
+        dirty_at_status_call: Option<usize>,
+    }
+
+    impl Sim {
+        fn count(&self, what: &str) -> usize {
+            self.log.iter().filter(|l| **l == what).count()
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Fake(Rc<RefCell<Sim>>);
+
+    impl Fake {
+        fn enter(&self, what: &'static str) -> Result<(), PlasmaError> {
+            let mut sim = self.0.borrow_mut();
+            sim.log.push(what);
+            sim.fail_next.pop_front().map_or(Ok(()), Err)
+        }
+    }
+
+    impl PlasmaApi for Fake {
+        fn status(&self) -> Result<Report, PlasmaError> {
+            self.enter("status")?;
+            let mut sim = self.0.borrow_mut();
+            if Some(sim.count("status")) == sim.dirty_at_status_call {
+                sim.dirty = true;
+            }
+            Ok(if sim.dirty {
+                differs_report()
+            } else {
+                parse(LIVE)
+            })
+        }
+
+        fn sync(&self) -> Result<Report, PlasmaError> {
+            self.enter("sync")?;
+            let mut sim = self.0.borrow_mut();
+            if !sim.stuck {
+                sim.dirty = false;
+            }
+            Ok(parse(LIVE))
+        }
+
+        fn prepare_reorder(&self) -> Result<Report, PlasmaError> {
+            self.enter("prepare")?;
+            let sim = self.0.borrow();
+            Ok(if sim.dirty && sim.reorder {
+                touched_report()
+            } else {
+                parse(LIVE)
+            })
+        }
+    }
+
+    struct Outcome {
+        events: Vec<AppEvent>,
+        saved: Vec<bool>,
+    }
+
+    impl Outcome {
+        fn statuses(&self) -> Vec<(&Report, Option<SystemTime>)> {
+            self.events
+                .iter()
+                .filter_map(|e| match e {
+                    AppEvent::Status { report, last_sync } => Some((report, *last_sync)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn errors(&self) -> Vec<&str> {
+            self.events
+                .iter()
+                .filter_map(|e| match e {
+                    AppEvent::Error(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn auto_sync_events(&self) -> Vec<bool> {
+            self.events
+                .iter()
+                .filter_map(|e| match e {
+                    AppEvent::AutoSync(b) => Some(*b),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    fn fast() -> Timing {
+        Timing {
+            backoff: vec![Duration::from_millis(1), Duration::from_millis(2)],
+            reorder_wait: Duration::from_millis(5),
+        }
+    }
+
+    /// Queues `msgs` followed by `Shutdown`, runs the worker to completion on this thread.
+    fn run_with(sim: &Fake, auto_sync: bool, msgs: &[Msg], timing: Timing) -> Outcome {
+        run_full(sim, auto_sync, msgs, timing, None, |_| Ok(()))
+    }
+
+    /// Like `run`, but `Shutdown` is sent only once `statuses` status events were emitted.
+    /// Needed when the worker waits (backoff, reorder pause): a queued `Shutdown` would
+    /// end that wait right away.
+    fn run_until(sim: &Fake, auto_sync: bool, msgs: &[Msg], statuses: usize) -> Outcome {
+        run_full(sim, auto_sync, msgs, fast(), Some(statuses), |_| Ok(()))
+    }
+
+    fn run_full(
+        sim: &Fake,
+        auto_sync: bool,
+        msgs: &[Msg],
+        timing: Timing,
+        stop_after_statuses: Option<usize>,
+        save_result: impl Fn(&State) -> io::Result<()> + 'static,
+    ) -> Outcome {
+        let (tx, rx) = mpsc::channel();
+        for m in msgs {
+            tx.send(*m).expect("receiver alive");
+        }
+        if stop_after_statuses.is_none() {
+            tx.send(Msg::Shutdown).expect("receiver alive");
+        }
+        let stop_tx = tx.clone();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let connect_sim = sim.clone();
+        let (ev, sv) = (events.clone(), saved.clone());
+        Worker::new(
+            rx,
+            move || {
+                let mut inner = connect_sim.0.borrow_mut();
+                inner.connects += 1;
+                match inner.connect_fail.pop_front() {
+                    Some(e) => Err(e),
+                    None => Ok(connect_sim.clone()),
+                }
+            },
+            State { auto_sync },
+            move |s| {
+                sv.borrow_mut().push(s.auto_sync);
+                save_result(s)
+            },
+            move |e| {
+                let mut events = ev.borrow_mut();
+                events.push(e);
+                let seen = events
+                    .iter()
+                    .filter(|e| matches!(e, AppEvent::Status { .. }))
+                    .count();
+                if Some(seen) == stop_after_statuses {
+                    stop_tx.send(Msg::Shutdown).expect("receiver alive");
+                }
+            },
+            timing,
+        )
+        .run();
+        drop(tx);
+        let events = events.borrow().clone();
+        let saved = saved.borrow().clone();
+        Outcome { events, saved }
+    }
+
+    fn run(sim: &Fake, auto_sync: bool, msgs: &[Msg]) -> Outcome {
+        run_with(sim, auto_sync, msgs, fast())
+    }
+
+    fn dirty_sim() -> Fake {
+        let f = Fake::default();
+        f.0.borrow_mut().dirty = true;
+        f
+    }
+
+    #[test]
+    fn auto_sync_on_and_differs_syncs_at_start() {
+        let sim = dirty_sim();
+        let out = run(&sim, true, &[]);
+        assert_eq!(sim.0.borrow().log, ["status", "prepare", "sync", "status"]);
+        assert_eq!(out.auto_sync_events(), [true]);
+        let statuses = out.statuses();
+        assert_eq!(statuses.len(), 1);
+        assert!(statuses[0].0.is_all_in_sync());
+        assert!(statuses[0].1.is_some(), "last_sync is set after a sync");
+    }
+
+    #[test]
+    fn auto_sync_off_only_reports_status() {
+        let sim = dirty_sim();
+        let out = run(&sim, false, &[Msg::ConfigChanged]);
+        assert_eq!(sim.0.borrow().count("sync"), 0);
+        assert_eq!(sim.0.borrow().count("prepare"), 0);
+        let statuses = out.statuses();
+        assert_eq!(
+            statuses.len(),
+            2,
+            "initial status and one per config change"
+        );
+        assert!(statuses.iter().all(|(r, t)| r.needs_sync() && t.is_none()));
+        assert_eq!(out.auto_sync_events(), [false]);
+    }
+
+    #[test]
+    fn config_change_with_auto_sync_syncs() {
+        let sim = Fake::default();
+        sim.0.borrow_mut().dirty_at_status_call = Some(2);
+        let out = run(&sim, true, &[Msg::ConfigChanged]);
+        assert_eq!(
+            sim.0.borrow().log,
+            ["status", "status", "prepare", "sync", "status"]
+        );
+        let statuses = out.statuses();
+        assert_eq!(statuses.len(), 2);
+        assert!(statuses.iter().all(|(r, _)| r.is_all_in_sync()));
+    }
+
+    #[test]
+    fn sync_now_syncs_even_with_auto_sync_off() {
+        let sim = Fake::default();
+        let out = run(&sim, false, &[Msg::SyncNow]);
+        assert_eq!(sim.0.borrow().count("sync"), 1);
+        let statuses = out.statuses();
+        assert!(statuses.last().is_some_and(|(_, t)| t.is_some()));
+    }
+
+    #[test]
+    fn own_write_does_not_trigger_a_second_sync() {
+        let sim = dirty_sim();
+        // the watcher reports our own write (twice, e.g. prepare + sync) after the sync
+        let out = run(&sim, true, &[Msg::ConfigChanged, Msg::ConfigChanged]);
+        assert_eq!(sim.0.borrow().count("sync"), 1);
+        assert!(out.statuses().iter().all(|(r, _)| r.is_all_in_sync()));
+        assert_eq!(out.statuses().len(), 3);
+    }
+
+    #[test]
+    fn retries_while_plasmashell_is_not_running() {
+        let sim = Fake::default();
+        sim.0.borrow_mut().fail_next = [PlasmaError::NotRunning, PlasmaError::NotRunning].into();
+        let out = run_until(&sim, true, &[], 1);
+        assert_eq!(sim.0.borrow().count("status"), 3);
+        assert_eq!(out.errors().len(), 1, "same error is reported once");
+        assert!(out.errors()[0].contains("not running"));
+        assert_eq!(out.statuses().len(), 1);
+    }
+
+    #[test]
+    fn retries_when_connecting_fails() {
+        let sim = Fake::default();
+        sim.0.borrow_mut().connect_fail = [PlasmaError::NotRunning, PlasmaError::NotRunning].into();
+        let out = run_until(&sim, true, &[], 1);
+        assert_eq!(sim.0.borrow().connects, 3);
+        assert_eq!(out.statuses().len(), 1);
+    }
+
+    #[test]
+    fn reconnects_after_a_connection_error() {
+        let sim = Fake::default();
+        sim.0.borrow_mut().fail_next = [PlasmaError::Connection(zbus::Error::InvalidReply)].into();
+        let out = run_until(&sim, true, &[], 1);
+        assert_eq!(sim.0.borrow().connects, 2);
+        assert_eq!(out.statuses().len(), 1);
+    }
+
+    #[test]
+    fn script_error_at_start_is_retried_but_not_later() {
+        // plasmashell may answer before its panels exist: retried during start-up
+        let sim = Fake::default();
+        sim.0.borrow_mut().fail_next =
+            [PlasmaError::Script("no panel on screen 0 (primary)".into())].into();
+        let out = run_until(&sim, true, &[], 1);
+        assert_eq!(sim.0.borrow().count("status"), 2);
+        assert_eq!(out.statuses().len(), 1);
+
+        // an error that cannot heal by waiting is reported once, not retried
+        let sim = Fake::default();
+        let parse_err = Report::parse("x").expect_err("invalid json");
+        sim.0.borrow_mut().fail_next = [parse_err].into();
+        let out = run_until(&sim, true, &[Msg::ConfigChanged], 1);
+        assert_eq!(
+            sim.0.borrow().count("status"),
+            2,
+            "no retry of a parse error"
+        );
+        assert_eq!(out.errors().len(), 1);
+        assert_eq!(out.statuses().len(), 1, "later messages still work");
+    }
+
+    #[test]
+    fn shutdown_interrupts_the_backoff() {
+        let sim = Fake::default();
+        sim.0.borrow_mut().connect_fail = std::iter::repeat_with(|| PlasmaError::NotRunning)
+            .take(100)
+            .collect();
+        let timing = Timing {
+            backoff: vec![Duration::from_secs(30)],
+            reorder_wait: Duration::from_secs(30),
+        };
+        let started = Instant::now();
+        let out = run_with(&sim, true, &[], timing);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(sim.0.borrow().connects, 1);
+        assert_eq!(out.errors().len(), 1);
+    }
+
+    #[test]
+    fn set_auto_sync_persists_and_syncs_when_enabled() {
+        let sim = dirty_sim();
+        let out = run(&sim, false, &[Msg::SetAutoSync(true)]);
+        assert_eq!(out.saved, [true]);
+        assert_eq!(out.auto_sync_events(), [false, true]);
+        assert_eq!(sim.0.borrow().count("sync"), 1);
+        assert!(
+            out.statuses()
+                .last()
+                .is_some_and(|(r, _)| r.is_all_in_sync())
+        );
+    }
+
+    #[test]
+    fn disabling_auto_sync_persists_and_does_not_sync() {
+        let sim = dirty_sim();
+        let out = run(&sim, true, &[Msg::SetAutoSync(false), Msg::ConfigChanged]);
+        assert_eq!(out.saved, [false]);
+        assert_eq!(out.auto_sync_events(), [true, false]);
+        assert_eq!(sim.0.borrow().count("sync"), 1, "only the start-up sync");
+        // setting the same value again does not write the state file again
+        let out = run(&sim, false, &[Msg::SetAutoSync(false)]);
+        assert!(out.saved.is_empty());
+    }
+
+    #[test]
+    fn state_save_failure_is_reported() {
+        let sim = Fake::default();
+        let out = run_full(&sim, true, &[Msg::SetAutoSync(false)], fast(), None, |_| {
+            Err(io::Error::other("disk full"))
+        });
+        assert!(out.errors().iter().any(|e| e.contains("disk full")));
+        assert_eq!(out.auto_sync_events(), [true, false], "state still applies");
+    }
+
+    #[test]
+    fn pure_reorder_is_prepared_then_synced_after_a_pause() {
+        let sim = dirty_sim();
+        sim.0.borrow_mut().reorder = true;
+        let started = Instant::now();
+        // a config event caused by the prepare write arrives during the pause
+        let out = run_full(
+            &sim,
+            true,
+            &[Msg::ConfigChanged],
+            Timing {
+                reorder_wait: Duration::from_millis(150),
+                ..fast()
+            },
+            Some(2),
+            |_| Ok(()),
+        );
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert_eq!(
+            sim.0.borrow().log,
+            ["status", "prepare", "sync", "status", "status"],
+            "queued event is handled after the sync and finds nothing to do"
+        );
+        assert!(out.statuses().iter().all(|(r, _)| r.is_all_in_sync()));
+    }
+
+    #[test]
+    fn no_pause_without_reorder() {
+        let sim = dirty_sim();
+        let timing = Timing {
+            reorder_wait: Duration::from_secs(30),
+            ..fast()
+        };
+        let started = Instant::now();
+        run_with(&sim, true, &[], timing);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn shutdown_interrupts_the_reorder_pause() {
+        let sim = dirty_sim();
+        sim.0.borrow_mut().reorder = true;
+        let timing = Timing {
+            reorder_wait: Duration::from_secs(30),
+            ..fast()
+        };
+        let started = Instant::now();
+        let out = run_with(&sim, true, &[], timing);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(sim.0.borrow().count("sync"), 0, "full list not written");
+        assert!(out.statuses().is_empty());
+    }
+
+    #[test]
+    fn gives_up_on_a_sync_that_never_converges() {
+        let sim = dirty_sim();
+        sim.0.borrow_mut().stuck = true;
+        let events = vec![Msg::ConfigChanged; 6];
+        let out = run(&sim, true, &events);
+        assert_eq!(sim.0.borrow().count("sync"), MAX_STUCK_SYNCS as usize);
+        assert!(out.errors().iter().any(|e| e.contains("does not converge")));
+
+        // an explicit "sync now" still tries again
+        let sim = dirty_sim();
+        sim.0.borrow_mut().stuck = true;
+        let mut events = vec![Msg::ConfigChanged; 4];
+        events.push(Msg::SyncNow);
+        run(&sim, true, &events);
+        assert_eq!(sim.0.borrow().count("sync"), MAX_STUCK_SYNCS as usize + 1);
+    }
 
     #[test]
     fn watcher_event_becomes_config_changed() {
         assert_eq!(Msg::from(watcher::Event::ConfigChanged), Msg::ConfigChanged);
+    }
+
+    #[test]
+    fn default_timing_matches_the_documented_backoff() {
+        let t = Timing::default();
+        let secs: Vec<u64> = t.backoff.iter().map(Duration::as_secs).collect();
+        assert_eq!(secs, [1, 2, 5, 10]);
+        assert_eq!(t.reorder_wait, Duration::from_secs(10));
     }
 }
