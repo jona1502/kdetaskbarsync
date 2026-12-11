@@ -332,6 +332,21 @@ Panel  Screen  Taskleiste  Tray     Starter
     }
 
     #[test]
+    fn renders_the_launcher_column() {
+        let report = Report::parse(include_str!("../tests/fixtures/status_v2_synthetic.json"))
+            .expect("fixture parses");
+        let table = render_table(&report);
+        assert!(table.contains("Starter"));
+        // panel 10 is the legacy master and carries the kickoff launcher
+        let lines: Vec<&str> = table.lines().collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("10") && l.ends_with("Master"))
+        );
+    }
+
+    #[test]
     fn describes_events_for_the_log() {
         let report = Report::parse(MIXED).expect("fixture parses");
         let status = |report: Report| AppEvent::Status {
