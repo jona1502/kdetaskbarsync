@@ -89,6 +89,10 @@ pub struct ViewModel {
     auto_sync: bool,
     autostart: bool,
     source_mode: SourceMode,
+    /// (panel, screen) of the monitor the last change came from (any mode).
+    last_source: Option<(String, String)>,
+    /// Hint for the user (e.g. a conflict), shown in the message line.
+    notice: Option<String>,
 }
 
 impl ViewModel {
@@ -126,6 +130,22 @@ impl ViewModel {
         self.auto_sync
     }
 
+    pub fn source_mode(&self) -> SourceMode {
+        self.source_mode
+    }
+
+    /// Sets the monitor the last change came from. Fed by a future `AppEvent`.
+    #[allow(dead_code)]
+    pub fn set_last_source(&mut self, source: Option<(String, String)>) {
+        self.last_source = source;
+    }
+
+    /// Sets or clears the hint line. Fed by a future `AppEvent`.
+    #[allow(dead_code)]
+    pub fn set_notice(&mut self, notice: Option<String>) {
+        self.notice = notice;
+    }
+
     /// Records the real autostart state (read from disk) after the switch was used.
     pub fn set_autostart(&mut self, enabled: bool, error: Option<String>) {
         self.autostart = enabled;
@@ -150,15 +170,18 @@ impl ViewModel {
 
     /// State for the window.
     pub fn view(&self, now: SystemTime) -> ViewState {
-        let (master_label, rows) = match &self.report {
-            Some(report) => (
-                match &report.master {
-                    Some(m) => format!("Master: Panel {} · Screen {}", m.panel, m.screen),
-                    None => "Master: –".to_string(),
-                },
-                rows(report),
-            ),
-            None => ("Master: –".to_string(), Vec::new()),
+        let rows = self.report.as_ref().map(rows).unwrap_or_default();
+        let master_label = match self.source_mode {
+            SourceMode::Any => match &self.last_source {
+                Some((panel, screen)) => {
+                    format!("Letzte Änderung von: Panel {panel} · Screen {screen}")
+                }
+                None => "Quelle: jeder Monitor".to_string(),
+            },
+            SourceMode::Primary => match self.report.as_ref().and_then(|r| r.master.as_ref()) {
+                Some(m) => format!("Master: Panel {} · Screen {}", m.panel, m.screen),
+                None => "Master: –".to_string(),
+            },
         };
         ViewState {
             master_label,
@@ -166,9 +189,14 @@ impl ViewModel {
             last_sync: self
                 .last_sync
                 .map(|t| relative_time(now.duration_since(t).unwrap_or_default())),
-            message: self.autostart_error.clone().or_else(|| self.status_error()),
+            message: self
+                .autostart_error
+                .clone()
+                .or_else(|| self.notice.clone())
+                .or_else(|| self.status_error()),
             auto_sync: self.auto_sync,
             autostart: self.autostart,
+            source_any: self.source_mode == SourceMode::Any,
         }
     }
 
@@ -206,6 +234,11 @@ mod tests {
     fn model_with(event: AppEvent) -> ViewModel {
         let mut model = ViewModel::new(true, false);
         model.apply(event);
+        model
+    }
+
+    fn primary(mut model: ViewModel) -> ViewModel {
+        model.apply(AppEvent::SourceMode(SourceMode::Primary));
         model
     }
 
@@ -251,7 +284,7 @@ mod tests {
 
     #[test]
     fn view_of_live_status() {
-        let model = model_with(status(LIVE));
+        let model = primary(model_with(status(LIVE)));
         let view = model.view(SystemTime::now());
         assert_eq!(view.master_label, "Master: Panel 179 · Screen 0");
         assert_eq!(view.rows.len(), 3);
@@ -264,7 +297,7 @@ mod tests {
 
     #[test]
     fn before_the_first_status_it_waits() {
-        let model = ViewModel::new(false, true);
+        let model = primary(ViewModel::new(false, true));
         let view = model.view(SystemTime::now());
         assert_eq!(view.master_label, "Master: –");
         assert!(view.rows.is_empty());
@@ -380,5 +413,66 @@ mod tests {
         let view = model.view(SystemTime::now());
         assert_eq!(view.message, None);
         assert!(view.autostart);
+    }
+
+    #[test]
+    fn any_mode_labels_the_source() {
+        let mut model = model_with(status(LIVE));
+        let view = model.view(SystemTime::now());
+        assert_eq!(view.master_label, "Quelle: jeder Monitor");
+        assert!(view.source_any);
+        model.set_last_source(Some(("104".into(), "1".into())));
+        assert_eq!(
+            model.view(SystemTime::now()).master_label,
+            "Letzte Änderung von: Panel 104 · Screen 1"
+        );
+        // Without any report the any-mode label is the same.
+        assert_eq!(
+            ViewModel::new(true, false)
+                .view(SystemTime::now())
+                .master_label,
+            "Quelle: jeder Monitor"
+        );
+    }
+
+    #[test]
+    fn primary_mode_keeps_master_label() {
+        let mut model = primary(model_with(status(LIVE)));
+        model.set_last_source(Some(("104".into(), "1".into())));
+        let view = model.view(SystemTime::now());
+        assert_eq!(view.master_label, "Master: Panel 179 · Screen 0");
+        assert!(!view.source_any);
+        assert_eq!(model.source_mode(), SourceMode::Primary);
+    }
+
+    #[test]
+    fn notice_shows_in_message_line() {
+        let mut model = model_with(status(LIVE));
+        model.set_notice(Some("Konflikt: zwei Monitore geändert".into()));
+        let view = model.view(SystemTime::now());
+        assert_eq!(
+            view.message.as_deref(),
+            Some("Konflikt: zwei Monitore geändert")
+        );
+        // The tooltip is not affected.
+        assert_eq!(model.tooltip(), "Alles synchron");
+        // An autostart error wins over the notice.
+        model.set_autostart(false, Some("denied".into()));
+        assert_eq!(
+            model.view(SystemTime::now()).message.as_deref(),
+            Some("Autostart: denied")
+        );
+        model.set_autostart(false, None);
+        model.set_notice(None);
+        assert_eq!(model.view(SystemTime::now()).message, None);
+    }
+
+    #[test]
+    fn source_mode_event_switches_the_view() {
+        let mut model = model_with(status(LIVE));
+        model.apply(AppEvent::SourceMode(SourceMode::Primary));
+        assert!(!model.view(SystemTime::now()).source_any);
+        model.apply(AppEvent::SourceMode(SourceMode::Any));
+        assert!(model.view(SystemTime::now()).source_any);
     }
 }

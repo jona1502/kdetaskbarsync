@@ -9,8 +9,12 @@
 
 #![allow(dead_code)]
 
+#[path = "../src/fsutil.rs"]
+mod fsutil;
 #[path = "../src/icons.rs"]
 mod icons;
+#[path = "../src/state.rs"]
+mod state;
 #[path = "../src/tray.rs"]
 mod tray;
 #[path = "../src/ui.rs"]
@@ -20,6 +24,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use state::SourceMode;
 use tray::TrayHandle;
 use ui::{CellState, RowView, Ui, UiCommand, ViewState};
 
@@ -32,7 +37,7 @@ fn row(panel: &str, screen: &str, taskbar: CellState, tray: CellState) -> RowVie
     }
 }
 
-fn demo_state(auto_sync: bool, autostart: bool, syncs: u32) -> ViewState {
+fn demo_state(auto_sync: bool, autostart: bool, source_any: bool, syncs: u32) -> ViewState {
     ViewState {
         master_label: "Master: Screen 0 (DP-1)".into(),
         rows: vec![
@@ -45,6 +50,7 @@ fn demo_state(auto_sync: bool, autostart: bool, syncs: u32) -> ViewState {
         message: Some("Demo: Tray auf Screen 2 weicht ab".into()),
         auto_sync,
         autostart,
+        source_any,
     }
 }
 
@@ -59,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (tx, rx) = mpsc::channel::<UiCommand>();
     let ui = Ui::new(tx.clone())?;
     let handle = ui.handle();
-    let tray = match TrayHandle::spawn(true, tx) {
+    let tray = match TrayHandle::spawn(true, true, tx) {
         Ok(tray) => Some(tray),
         Err(err) => {
             eprintln!("tray unavailable: {err}");
@@ -69,17 +75,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(tray) = &tray {
         tray.set_status("Demo: alles synchron");
     }
-    handle.update(demo_state(true, false, 0))?;
+    handle.update(demo_state(true, false, true, 0))?;
 
     // Stands in for the app's main logic: reacts to commands on its own thread.
     let controller = handle.clone();
     thread::spawn(move || {
-        let (mut auto_sync, mut autostart, mut syncs) = (true, false, 0);
+        let (mut auto_sync, mut autostart, mut source_any, mut syncs) = (true, false, true, 0);
         for command in rx {
             eprintln!("command: {command:?}");
             match command {
                 UiCommand::SyncNow => syncs += 1,
                 UiCommand::SetAutoSync(on) => auto_sync = on,
+                UiCommand::SetSourceMode(mode) => source_any = mode == SourceMode::Any,
                 UiCommand::SetAutostart(on) => autostart = on,
                 UiCommand::ShowWindow => {
                     let _ = controller.show();
@@ -91,9 +98,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(tray) = &tray {
                 tray.set_auto_sync(auto_sync);
+                tray.set_source_any(source_any);
                 tray.set_status(&format!("Demo: {syncs} Syncs, Auto-Sync {auto_sync}"));
             }
-            let _ = controller.update(demo_state(auto_sync, autostart, syncs));
+            let _ = controller.update(demo_state(auto_sync, autostart, source_any, syncs));
         }
     });
 

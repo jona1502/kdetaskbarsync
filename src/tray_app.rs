@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::app::{self, AppEvent, AppHandle, Msg};
 use crate::instance::{self, Instance};
-use crate::state::State;
+use crate::state::{SourceMode, State};
 use crate::tray::TrayHandle;
 use crate::ui::{Ui, UiCommand, UiHandle, ViewState};
 use crate::view::ViewModel;
@@ -29,6 +29,7 @@ struct Pushed {
     view: Option<ViewState>,
     tooltip: Option<String>,
     auto_sync: Option<bool>,
+    source_any: Option<bool>,
 }
 
 struct Inner {
@@ -101,6 +102,11 @@ impl Shared {
             tray.set_auto_sync(auto_sync);
             inner.pushed.auto_sync = Some(auto_sync);
         }
+        let source_any = inner.model.source_mode() == SourceMode::Any;
+        if inner.pushed.source_any != Some(source_any) {
+            tray.set_source_any(source_any);
+            inner.pushed.source_any = Some(source_any);
+        }
     }
 }
 
@@ -122,6 +128,11 @@ fn dispatch(
                 let _ = to_worker.send(Msg::SetAutoSync(on));
                 // The worker confirms with an event; this makes the tray follow at once.
                 shared.update_forced(|m| m.apply(AppEvent::AutoSync(on)));
+            }
+            UiCommand::SetSourceMode(mode) => {
+                let _ = to_worker.send(Msg::SetSourceMode(mode));
+                // The worker confirms with an event; this makes window and tray follow at once.
+                shared.update_forced(|m| m.apply(AppEvent::SourceMode(mode)));
             }
             UiCommand::SetAutostart(on) => {
                 let result = if on {
@@ -178,7 +189,11 @@ pub fn run() -> u8 {
             return EXIT_ERROR;
         }
     };
-    let tray = match TrayHandle::spawn(state.auto_sync, commands_tx.clone()) {
+    let tray = match TrayHandle::spawn(
+        state.auto_sync,
+        state.source_mode == SourceMode::Any,
+        commands_tx.clone(),
+    ) {
         Ok(tray) => Some(tray),
         Err(e) => {
             eprintln!("kdetaskbarsync: no tray icon: {e}");
@@ -186,7 +201,8 @@ pub fn run() -> u8 {
         }
     };
 
-    let model = ViewModel::new(state.auto_sync, crate::autostart::is_enabled());
+    let mut model = ViewModel::new(state.auto_sync, crate::autostart::is_enabled());
+    model.apply(AppEvent::SourceMode(state.source_mode));
     let shared = Arc::new(Shared::new(model, ui.handle(), tray.clone()));
     shared.refresh();
 

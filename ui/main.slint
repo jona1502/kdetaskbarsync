@@ -14,7 +14,7 @@ export struct RowData {
 component StateCell inherits Text {
     in property <CellState> state;
 
-    text: state == CellState.master ? "Master"
+    text: state == CellState.master ? "Quelle"
         : state == CellState.in-sync ? "✓ synchron"
         : state == CellState.differs ? "⚠ weicht ab"
         : state == CellState.missing ? "–"
@@ -42,9 +42,11 @@ export component MainWindow inherits Window {
     in property <string> message;
     in-out property <bool> auto-sync;
     in-out property <bool> autostart;
+    in-out property <bool> source-any;
 
     callback sync-now();
     callback auto-sync-toggled(bool);
+    callback source-any-toggled(bool);
     callback autostart-toggled(bool);
 
     // Column widths shared by header and rows.
@@ -106,6 +108,11 @@ export component MainWindow inherits Window {
             text: "Automatisch syncen";
             checked <=> root.auto-sync;
             toggled => { root.auto-sync-toggled(self.checked); }
+        }
+        CheckBox {
+            text: "Änderungen von jedem Monitor übernehmen";
+            checked <=> root.source-any;
+            toggled => { root.source-any-toggled(self.checked); }
         }
         CheckBox {
             text: "Mit Plasma starten";

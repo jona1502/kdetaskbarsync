@@ -10,6 +10,7 @@ use ksni::menu::{CheckmarkItem, StandardItem};
 use ksni::{MenuItem, Status, ToolTip, Tray};
 
 use crate::icons::{self, ICON_ACTIVE, ICON_PAUSED};
+use crate::state::SourceMode;
 use crate::ui::UiCommand;
 
 const TITLE: &str = "KDE Taskbar Sync";
@@ -29,6 +30,7 @@ type Notify = Box<dyn Fn(UiCommand) + Send>;
 
 struct SyncTray {
     auto_sync: bool,
+    source_any: bool,
     status: String,
     notify: Notify,
     /// Extra icon theme root with the bundled icons (see [`crate::icons`]).
@@ -108,6 +110,22 @@ impl Tray for SyncTray {
                 ..Default::default()
             }
             .into(),
+            CheckmarkItem {
+                label: "Jeder Monitor als Quelle".into(),
+                checked: self.source_any,
+                activate: Box::new(|tray: &mut Self| {
+                    // Flip locally right away; the app confirms via set_source_any.
+                    tray.source_any = !tray.source_any;
+                    let mode = if tray.source_any {
+                        SourceMode::Any
+                    } else {
+                        SourceMode::Primary
+                    };
+                    tray.send(UiCommand::SetSourceMode(mode));
+                }),
+                ..Default::default()
+            }
+            .into(),
             MenuItem::Separator,
             StandardItem {
                 label: "Beenden".into(),
@@ -129,12 +147,17 @@ pub struct TrayHandle {
 impl TrayHandle {
     /// Starts the tray on its own thread. Clicks are sent to `commands`,
     /// converted via `T::from(UiCommand)`.
-    pub fn spawn<T>(auto_sync: bool, commands: Sender<T>) -> Result<Self, ksni::Error>
+    pub fn spawn<T>(
+        auto_sync: bool,
+        source_any: bool,
+        commands: Sender<T>,
+    ) -> Result<Self, ksni::Error>
     where
         T: From<UiCommand> + Send + 'static,
     {
         let tray = SyncTray {
             auto_sync,
+            source_any,
             status: String::new(),
             // A send only fails if the receiver is gone, i.e. the app is shutting down.
             notify: Box::new(move |command| {
@@ -149,6 +172,11 @@ impl TrayHandle {
     /// Reflects the auto-sync state in the menu checkmark and the icon.
     pub fn set_auto_sync(&self, on: bool) {
         self.handle.update(|tray| tray.auto_sync = on);
+    }
+
+    /// Reflects the source mode in the menu checkmark.
+    pub fn set_source_any(&self, on: bool) {
+        self.handle.update(|tray| tray.source_any = on);
     }
 
     /// Sets the tooltip body: a short status or the last error.
@@ -167,6 +195,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let tray = SyncTray {
             auto_sync,
+            source_any: true,
             status: String::new(),
             notify: Box::new(move |command| {
                 let _ = tx.send(command);
@@ -197,7 +226,7 @@ mod tests {
         let (mut tray, rx) = tray(true);
         click(&mut tray, 0);
         click(&mut tray, 1);
-        click(&mut tray, 4);
+        click(&mut tray, 5);
         assert_eq!(rx.try_recv(), Ok(UiCommand::ShowWindow));
         assert_eq!(rx.try_recv(), Ok(UiCommand::SyncNow));
         assert_eq!(rx.try_recv(), Ok(UiCommand::Quit));
@@ -211,6 +240,21 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(UiCommand::SetAutoSync(false)));
         click(&mut tray, 2);
         assert_eq!(rx.try_recv(), Ok(UiCommand::SetAutoSync(true)));
+    }
+
+    #[test]
+    fn source_mode_checkmark_toggles_and_notifies() {
+        let (mut tray, rx) = tray(true);
+        assert!(matches!(&tray.menu()[3], MenuItem::Checkmark(c) if c.checked));
+        click(&mut tray, 3);
+        assert!(!tray.source_any);
+        assert_eq!(
+            rx.try_recv(),
+            Ok(UiCommand::SetSourceMode(SourceMode::Primary))
+        );
+        click(&mut tray, 3);
+        assert_eq!(rx.try_recv(), Ok(UiCommand::SetSourceMode(SourceMode::Any)));
+        assert!(matches!(tray.menu()[4], MenuItem::Separator));
     }
 
     #[test]
