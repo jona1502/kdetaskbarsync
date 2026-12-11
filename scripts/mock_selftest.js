@@ -71,18 +71,45 @@ assert.deepStrictEqual(find(s.result, 30, ICON).changedKeys, []);
 assert.deepStrictEqual(s.store[31], scenario().panels[2].widgets[0].config, "stale widget untouched");
 assert.ok(find(s.result, 20, TRAY).changedKeys.length, "widgets without an EXPECT entry are written");
 
-// reorder: prepare writes the baseline list minus the moved entries, sync writes the full list
+// reorder: a pure reorder of launchers is applied live (remove all, re-insert, flip showOnlyMinimized); nothing else is written
 const re = scenario();
 re.panels[1].widgets[0].config.launchers = ["applications:firefox.desktop", "applications:org.kde.konsole.desktop", "preferred://filemanager",
     "[a-uuid,b-uuid]\napplications:kate.desktop", "applications:x.desktop?foo=1&bar=2"];
-let p = run(re, MODE("prepare_reorder") + "\n" + D);
-assert.deepStrictEqual(find(p.result, 20, ICON).reorderOnlyKeys, ["launchers"]);
 const baseL = scenario().panels[0].widgets[0].config.launchers;
-assert.deepStrictEqual(p.store[21].launchers, [baseL[0], baseL[3], baseL[4]], "entries at their baseline index stay, moved ones are left out");
-p = run(re, MODE("sync") + "\n" + D);
-assert.deepStrictEqual(p.store[21].launchers, baseL, "sync writes the full baseline list");
-p = run(re, MODE("prepare_reorder") + "\n" + D);
-assert.deepStrictEqual(p.store[31], scenario().panels[2].widgets[0].config, "prepare_reorder writes nothing else");
+let p = run(re, MODE("sync") + "\n" + D);
+assert.deepStrictEqual(find(p.result, 20, ICON).reorderOnlyKeys, ["launchers"]);
+assert.deepStrictEqual(find(p.result, 20, ICON).changedKeys, ["launchers"]);
+assert.deepStrictEqual(p.writes.filter(x => x.id === 21), [
+    { id: 21, key: "launchers", value: [] },
+    { id: 21, key: "launchers", value: baseL },
+    { id: 21, key: "showOnlyMinimized", value: true },
+    { id: 21, key: "showOnlyMinimized", value: false },
+], "remove all, re-insert the baseline list, flip the filter and flip it back");
+assert.deepStrictEqual(p.store[21].launchers, baseL, "the full baseline list is written (raw strings)");
+assert.strictEqual(find(p.result, 20, ICON).verifiedInSync, true);
+p = run(re, MODE("sync") + "\n" + D + "\nvar TARGETS = [30];");
+assert.ok(!p.writes.some(x => x.id === 21), "an untargeted reorder is not applied");
+// the user's showOnlyMinimized is restored, not forced to false
+const keep = JSON.parse(JSON.stringify(re));
+keep.panels[1].widgets[0].config.showOnlyMinimized = "true";
+p = run(keep, MODE("sync") + "\n" + D);
+assert.deepStrictEqual(p.writes.filter(x => x.id === 21 && x.key === "showOnlyMinimized").map(x => x.value), [false, true]);
+// a non-reorder change (other entries) is a plain write, no flip; the same holds for the legacy path
+p = run(scenario(), MODE("sync") + "\n" + D);
+assert.deepStrictEqual(p.writes.filter(x => x.id === 31 && x.key === "launchers").length, 1);
+assert.ok(!p.writes.some(x => x.key === "showOnlyMinimized"));
+// legacy path (no DESIRED) applies a pure reorder live too
+const leg = scenario();
+leg.panels[1].widgets[0].config.launchers = baseL.slice().reverse();   // raw strings: the legacy diff compares them as they are
+p = run(leg, MODE("sync"));
+assert.deepStrictEqual(p.writes.filter(x => x.id === 21).map(x => x.key), ["launchers", "launchers", "showOnlyMinimized", "showOnlyMinimized"]);
+assert.deepStrictEqual(p.store[21].launchers, baseL);
+// status never writes; the deprecated prepare_reorder mode is a no-op
+for (const m of ["status", "prepare_reorder"]) {
+    p = run(re, MODE(m) + "\n" + D);
+    assert.strictEqual(p.writes.length, 0, m + " writes nothing");
+    assert.ok(!find(p.result, 20, ICON).reorderOnlyKeys);
+}
 
 // legacy callers: no DESIRED, no changes in behaviour
 r = run(scenario(), MODE("status")).result;

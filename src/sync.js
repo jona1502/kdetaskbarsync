@@ -7,8 +7,8 @@
 // Without DESIRED (legacy): the first screen-0 panel with a watched widget is the master; only panels on screens > 0 are compared/written.
 // With DESIRED: statuses are relative to DESIRED (types without an entry: "no_baseline"); every widget of those types on every panel with
 // screen >= 0 (including screen 0) is a participant and is written when its canonical form (see canonOf) differs.
-// "prepare_reorder" (step 1 of the reorder workaround): for ordered lists that differ only in order, write the baseline list minus the
-// entries whose index differs (nothing else is touched); the caller waits, then runs "sync" to write the full list.
+// Pure reorders of "launchers" (same entries, other order) are applied live in "sync" (see liveReorder); "prepare_reorder" is a
+// deprecated no-op kept so older callers still work (it writes nothing and reports nothing).
 // Every widget result also carries "config" (typed [General] map), "canon" (canonical comparison form) and "fp" (fingerprint of canon).
 // Prints exactly one JSON object.  Wrapped in an IIFE so nothing leaks into plasmashell's global scope.
 (function () {
@@ -129,10 +129,10 @@
                     tcmp = asList ? { list: true, set: me.set, v: te.v === "" ? [] : (te.list ? te.v : [te.v]) } : te;
                 }
                 if (norm(me) !== norm(tcmp)) {
-                    var ro = false;   // same members, different order (the taskmanager does not apply pure reorders live)
+                    var ro = false;   // same members, different order (written via liveReorder, a plain write is not shown by the taskmanager)
                     if (me.list && tcmp.list && !me.set && me.v.length === tcmp.v.length)
                         ro = JSON.stringify(me.v.slice().sort()) === JSON.stringify(tcmp.v.slice().sort());
-                    out.push({ key: k, action: "write", list: me.list, value: me.v, reorderOnly: ro, old: tcmp.v });
+                    out.push({ key: k, action: "write", list: me.list, value: me.v, reorderOnly: ro });
                 }
             } else if (te && !isEmpty(te)) {
                 // master lacks the key, target has a non-empty value
@@ -145,7 +145,7 @@
     }
 
     // Like diff(), but decides by canonical form: an equivalent spelling (see canonValue) is not a difference.
-    // Writes still carry the baseline's raw value. "cmpValue" is the baseline's canonical list, "old" the target's.
+    // Writes still carry the baseline's raw value.
     function diffCanon(m, t) {
         var all = {}, i, out = [];
         for (i = 0; i < m.keys.length; i++) all[m.keys[i]] = 1;
@@ -157,13 +157,26 @@
             if (JSON.stringify(mc) === JSON.stringify(tc)) continue;
             if (me) {
                 var ro = me.list && !me.set && mc.length === tc.length && JSON.stringify(mc.slice().sort()) === JSON.stringify(tc.slice().sort());
-                out.push({ key: k, action: "write", list: me.list, value: me.list ? copyList(me.v) : String(me.v), reorderOnly: ro, old: tc, cmpValue: mc });
+                out.push({ key: k, action: "write", list: me.list, value: me.list ? copyList(me.v) : String(me.v), reorderOnly: ro });
             } else if (te.list) out.push({ key: k, action: "write", list: true, value: [] });   // baseline lacks the key, target has a list
             else out.push({ key: k, action: "unresolved", list: false, value: "" });            // scalars cannot be deleted
         }
         return out;
     }
     function hasOwn(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+
+    // Applies a pure reorder of "launchers" live. A plain write changes the config but not the bar: the view order comes from
+    // TasksModel's manual sort map, which is only re-sorted when launchers are inserted or removed, and forceResort() is not
+    // reachable from scripting. So: remove all launcher rows and re-insert them in the new order (same event-loop turn, no frame
+    // is painted in between), then flip a filter property so the sort proxy re-places all rows. Never toggle sortingStrategy.
+    function liveReorder(w, value) {
+        w.currentConfigGroup = ["General"];
+        var cur = String(w.readConfig("showOnlyMinimized", false)) === "true";   // flip and restore, whatever the user has
+        w.writeConfig("launchers", []);
+        w.writeConfig("launchers", value.slice());
+        w.writeConfig("showOnlyMinimized", !cur);
+        w.writeConfig("showOnlyMinimized", cur);
+    }
 
     var result = { mode: mode, plasma: applicationVersion, baseline: desired === null ? "master" : "desired", master: null, primary: null, results: [], skipped: [], errors: [] };
     var ps = panels();
@@ -204,7 +217,7 @@
     }
     var differ = desired !== null ? diffCanon : diff;
 
-    // Compares one widget with its baseline and (in sync / prepare_reorder, if allowed) writes the differences.
+    // Compares one widget with its baseline and (in sync, if allowed) writes the differences.
     function handleWidget(p, w, type, base, canWrite) {
         var r = { panel: p.id, screen: p.screen, type: type, widget: w.id, status: "in_sync", changedKeys: [] };
         try {
@@ -217,31 +230,23 @@
                 for (di = 0; di < d.length; di++) r.diffKeys.push(d[di].key);
             }
             var writes = false;   // would this run write anything to the widget?
-            for (di = 0; di < d.length; di++) if (d[di].action === "write" && (mode === "sync" || d[di].reorderOnly)) writes = true;
-            if (mode === "status") writes = false;
+            for (di = 0; di < d.length; di++) if (d[di].action === "write" && mode === "sync") writes = true;
             if (writes && !canWrite) { r.notTargeted = true; writes = false; }
             if (writes && expect !== null && hasOwn(expect, String(w.id)) && expect[String(w.id)] !== fpOf(canonOf(t))) {
                 r.stale = true;   // changed since the caller looked: leave it alone, the caller re-reads and re-plans
                 writes = false;
             }
-            if (writes && mode === "prepare_reorder") {
-                w.currentConfigGroup = ["General"];
-                for (di = 0; di < d.length; di++) {
-                    if (!d[di].reorderOnly) continue;
-                    var keep = [], ref = d[di].cmpValue || d[di].value;   // baseline entries that already sit at their baseline index
-                    for (var ki = 0; ki < d[di].value.length; ki++) if (d[di].old[ki] === ref[ki]) keep.push(d[di].value[ki]);
-                    w.writeConfig(d[di].key, keep);
-                    r.changedKeys.push(d[di].key);
-                    if (!r.reorderOnlyKeys) r.reorderOnlyKeys = [];
-                    r.reorderOnlyKeys.push(d[di].key);
-                }
-            }
             if (mode === "sync" && d.length && canWrite && !r.stale) {
                 w.currentConfigGroup = ["General"];
                 for (di = 0; di < d.length; di++) {
                     if (d[di].action === "unresolved") { unresolved.push(d[di].key); continue; }
-                    // lists are written as real JS arrays; scalars as strings
-                    w.writeConfig(d[di].key, d[di].list ? d[di].value.slice() : d[di].value);
+                    if (d[di].reorderOnly && d[di].key === "launchers") {
+                        liveReorder(w, d[di].value);
+                        w.currentConfigGroup = ["General"];
+                    } else {
+                        // lists are written as real JS arrays; scalars as strings
+                        w.writeConfig(d[di].key, d[di].list ? d[di].value.slice() : d[di].value);
+                    }
                     r.changedKeys.push(d[di].key);
                     if (d[di].reorderOnly) { if (!r.reorderOnlyKeys) r.reorderOnlyKeys = []; r.reorderOnlyKeys.push(d[di].key); }
                 }
