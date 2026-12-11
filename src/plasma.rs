@@ -4,6 +4,14 @@ use std::error::Error as StdError;
 use std::fmt;
 
 use serde::Deserialize;
+use zbus::blocking::Connection;
+
+const SERVICE: &str = "org.kde.plasmashell";
+const PATH: &str = "/PlasmaShell";
+const INTERFACE: &str = "org.kde.PlasmaShell";
+
+/// The script, embedded at build time. It expects a `var MODE = "...";` line in front.
+const SYNC_JS: &str = include_str!("sync.js");
 
 /// Everything that can go wrong when talking to plasmashell.
 #[derive(Debug)]
@@ -98,6 +106,20 @@ pub enum Status {
     Missing,
     /// Reading or writing this widget threw in the script.
     Error,
+}
+
+impl Mode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Sync => "sync",
+        }
+    }
+}
+
+/// Builds the full script for `mode`: the `var MODE` line followed by `sync.js`.
+fn build_script(mode: Mode) -> String {
+    format!("var MODE = \"{}\";\n{SYNC_JS}", mode.as_str())
 }
 
 /// The panel all other panels are synced from.
@@ -257,6 +279,49 @@ impl Report {
             }
         }
         rows
+    }
+}
+
+/// Client for plasmashell's scripting interface; holds one session-bus connection.
+pub struct Plasma {
+    conn: Connection,
+}
+
+impl Plasma {
+    /// Connects to the session bus. Does not require plasmashell to be running yet.
+    pub fn connect() -> Result<Self, PlasmaError> {
+        let conn = Connection::session().map_err(PlasmaError::Connection)?;
+        Ok(Self { conn })
+    }
+
+    /// Read-only: compares all panels against the master.
+    pub fn status(&self) -> Result<Report, PlasmaError> {
+        self.run(Mode::Status)
+    }
+
+    /// Writes differing values from the master to the other panels.
+    pub fn sync(&self) -> Result<Report, PlasmaError> {
+        self.run(Mode::Sync)
+    }
+
+    fn run(&self, mode: Mode) -> Result<Report, PlasmaError> {
+        let script = build_script(mode);
+        let reply = self
+            .conn
+            .call_method(
+                Some(SERVICE),
+                PATH,
+                Some(INTERFACE),
+                "evaluateScript",
+                &(script.as_str(),),
+            )
+            .map_err(PlasmaError::from_call)?;
+        let output: String = reply
+            .body()
+            .deserialize()
+            .map_err(PlasmaError::Connection)?;
+        let report = Report::parse(&output)?;
+        Ok(report)
     }
 }
 
