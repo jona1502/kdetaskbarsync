@@ -1,6 +1,6 @@
 // kdetaskbarsync: status / sync of widget [General] config between Plasma panels.
 // Embedded via include_str! by the Rust app; the caller prepends literal lines (all but MODE optional):
-//   var MODE = "status";  or  "sync";
+//   var MODE = "status";  or  "sync";  or  "fp";   ("fp": lean read-only mode, only the fingerprint of every participant widget, for polling)
 //   var DESIRED = { "<widget plugin id>": { keys: [..], vals: { k: { list, set, v } } }, ... };   what every participant must look like
 //   var EXPECT  = { "<widget id>": "<fp>" };   compare-and-swap: a widget whose current fp differs is not written, result has stale: true
 //   var TARGETS = [ <panel id>, ... ];         writes are restricted to these panels (others are only read)
@@ -12,7 +12,7 @@
 // Prints exactly one JSON object.  Wrapped in an IIFE so nothing leaks into plasmashell's global scope.
 (function () {
     var mode = (typeof MODE === "undefined") ? "status" : MODE;
-    if (mode !== "status" && mode !== "sync") throw new Error("MODE must be 'status' or 'sync', got " + mode);
+    if (mode !== "status" && mode !== "sync" && mode !== "fp") throw new Error("MODE must be 'status', 'sync' or 'fp', got " + mode);
     var desired = (typeof DESIRED === "undefined") ? null : DESIRED;
     var expect = (typeof EXPECT === "undefined") ? null : EXPECT;
     var targets = (typeof TARGETS === "undefined") ? null : TARGETS;
@@ -196,6 +196,27 @@
     var ps = panels();
     // plasmashell may answer before its panels exist: the caller treats this error as "not ready yet"
     if (ps.length === 0) throw new Error("no panels (plasmashell not ready)");
+
+    // Lean read-only mode for polling: {panel, screen, type, widget, fp} of every participant widget (screen >= 0, watched types).
+    // fp comes from the same fingerprint() as the "fp" of a status result, so the values are directly comparable.
+    if (mode === "fp") {
+        var fpOut = { mode: "fp", plasma: applicationVersion, results: [], errors: [] };
+        for (var fpi = 0; fpi < ps.length; fpi++) {
+            var fpp = ps[fpi];
+            if (fpp.screen < 0) continue;
+            var fws = fpp.widgets();
+            for (var fwi = 0; fwi < fws.length; fwi++) {
+                var fw = fws[fwi];
+                if (!inArr(WATCHED, fw.type)) continue;
+                try {
+                    fpOut.results.push({ panel: fpp.id, screen: fpp.screen, type: fw.type, widget: fw.id, fp: fingerprint(fw).fp });
+                    fw.currentConfigGroup = [];
+                } catch (e) { fpOut.errors.push("panel " + fpp.id + " widget " + fw.id + ": " + e); }
+            }
+        }
+        print(JSON.stringify(fpOut));
+        return;
+    }
 
     // primary / master panel: screen 0 (prefer one that contains a watched widget)
     var masterPanel = null, cands = [];
