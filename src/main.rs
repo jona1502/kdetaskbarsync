@@ -3,8 +3,9 @@
 //! * no arguments: the tray app (tray icon, window, auto-sync).
 //! * `--headless`: the same sync core without any UI, logging to stderr, including the timing
 //!   of every check (`trace:` lines).
-//! * `--status`: print a table of all panels and exit (0 in sync, 1 differs, 2 error).
-//! * `--sync`: sync once, print the table and exit (same exit codes).
+//! * `--status`: print a table of all panels and exit (0 in sync, 1 differs, 2 error). Read-only:
+//!   it never writes to Plasma or to the snapshot.
+//! * `--sync`: run one check through the planner, print the table and exit (same exit codes).
 
 mod app;
 mod autostart;
@@ -27,7 +28,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use app::AppEvent;
-use plasma::{Plasma, PlasmaApi, Report, Status, WidgetResult};
+use plasma::{Plasma, Report, Status, WidgetResult};
+use snapshot::Snapshot;
 use state::State;
 use watcher::ConfigWatcher;
 
@@ -46,8 +48,8 @@ kdetaskbarsync - keeps the taskbar and system tray of all Plasma panels in sync 
 USAGE:
     kdetaskbarsync             start the tray app (tray icon, window, auto-sync)
     kdetaskbarsync --headless  run without any UI, logging events and timings to stderr (stop it with SIGTERM/kill)
-    kdetaskbarsync --status    print the sync status of all panels and exit
-    kdetaskbarsync --sync      sync once, print the status and exit
+    kdetaskbarsync --status    print the sync status of all panels and exit (read-only)
+    kdetaskbarsync --sync      run one sync check, print the status and exit
     kdetaskbarsync --help      show this help
     kdetaskbarsync --version   show the version
 
@@ -162,7 +164,8 @@ fn exit_code_for(report: &Report) -> u8 {
 }
 
 fn run_status() -> u8 {
-    let result = Plasma::connect().and_then(|plasma| plasma.status());
+    let (snapshot, _) = Snapshot::load();
+    let result = Plasma::connect().and_then(|plasma| app::status_once(&plasma, &snapshot));
     match result {
         Ok(report) => {
             print!("{}", render_table(&report));
@@ -176,16 +179,19 @@ fn run_status() -> u8 {
 }
 
 fn run_sync() -> u8 {
-    let result = Plasma::connect().and_then(|plasma| app::sync_once(&plasma));
-    match result {
-        Ok(report) => {
+    let outcome = app::sync_once();
+    for error in &outcome.errors {
+        eprintln!("kdetaskbarsync: {error}");
+    }
+    if let Some(notice) = &outcome.notice {
+        eprintln!("kdetaskbarsync: {notice}");
+    }
+    match outcome.report {
+        Some(report) => {
             print!("{}", render_table(&report));
             exit_code_for(&report)
         }
-        Err(e) => {
-            eprintln!("kdetaskbarsync: {e}");
-            EXIT_ERROR
-        }
+        None => EXIT_ERROR,
     }
 }
 

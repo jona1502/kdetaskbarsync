@@ -336,6 +336,7 @@ impl Report {
     /// The legacy master's config per widget type (first widget of each type): the desired
     /// state that makes every panel equal to the master. Empty if the report carries no
     /// configs, which makes the script compare and write nothing.
+    #[cfg(test)]
     pub fn desired_from_master(&self) -> Desired {
         let mut desired = Desired::new();
         for w in self.results.iter().filter(|w| w.status == Status::Master) {
@@ -408,6 +409,7 @@ pub trait PlasmaApi {
     }
 
     /// [`status_with`](Self::status_with) without input: legacy master baseline.
+    #[allow(dead_code)] // convenience for the live tests
     fn status(&self) -> Result<Report, PlasmaError> {
         self.status_with(&ScriptInput::default())
     }

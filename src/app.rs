@@ -4,9 +4,10 @@
 //! The UI and the tray never call Plasma themselves. They send messages into the worker's
 //! channel and render the events they get back, so everything here works without a GUI.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -150,20 +151,78 @@ pub fn spawn(
     Ok(AppHandle { tx, join })
 }
 
-/// The script input that makes all panels equal to the master of `before`.
-fn input_for(before: &Report) -> ScriptInput {
+/// The status request for `snapshot`: relative to its canonical configs, or, without any, to
+/// the legacy master (the panel on screen 0).
+fn status_input_for(snapshot: &Snapshot) -> ScriptInput {
+    let desired: Desired = snapshot
+        .types()
+        .filter_map(|(ty, entry)| {
+            let config = serde_json::from_value::<Config>(entry.canonical.clone()).ok()?;
+            Some((ty.to_string(), config))
+        })
+        .collect();
     ScriptInput {
-        desired: Some(before.desired_from_master()),
+        desired: (!desired.is_empty()).then_some(desired),
         ..ScriptInput::default()
     }
 }
 
-/// One-shot sync for the command line (blocking). A pure reorder of the launchers is applied
-/// live by the script, so there is nothing to wait for. Returns the status after syncing.
-pub fn sync_once<P: PlasmaApi>(api: &P) -> Result<Report, PlasmaError> {
-    let input = input_for(&api.status()?);
-    api.sync_with(&input)?;
-    api.status()
+/// Read-only status for the command line, relative to the stored snapshot. Writes nothing,
+/// neither to Plasma nor to the snapshot.
+pub fn status_once<P: PlasmaApi>(api: &P, snapshot: &Snapshot) -> Result<Report, PlasmaError> {
+    api.status_with(&status_input_for(snapshot))
+}
+
+/// What a one-shot sync has to tell.
+#[derive(Debug, Default)]
+pub struct SyncOutcome {
+    /// The status after the sync; `None` if there was none (Plasma not reachable).
+    pub report: Option<Report>,
+    /// Everything that went wrong, in order.
+    pub errors: Vec<String>,
+    /// Hint about overridden changes (conflict).
+    pub notice: Option<String>,
+}
+
+/// One-shot sync for the command line (blocking): one check cycle through the planner, with
+/// the same snapshot handling as the tray app. Does not wait for plasmashell to appear.
+pub fn sync_once() -> SyncOutcome {
+    sync_once_with(Plasma::connect, State::load(), Persist::on_disk())
+}
+
+fn sync_once_with<P, C>(connect: C, state: State, persist: Persist) -> SyncOutcome
+where
+    P: PlasmaApi,
+    C: FnMut() -> Result<P, PlasmaError>,
+{
+    // No sender: every wait for plasmashell ends at once with `Shutdown`, so the first
+    // failure is final instead of being retried.
+    let (_, rx) = mpsc::channel();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&events);
+    let mut worker = Worker::new(
+        rx,
+        connect,
+        state,
+        persist,
+        move |e| sink.borrow_mut().push(e),
+        Timing {
+            backoff: vec![Duration::from_millis(1)],
+        },
+    );
+    // Failures were reported as events.
+    let _ = worker.handle(Msg::SyncNow);
+    drop(worker);
+    let mut outcome = SyncOutcome::default();
+    for event in events.take() {
+        match event {
+            AppEvent::Status { report, .. } => outcome.report = Some(report),
+            AppEvent::Error(text) => outcome.errors.push(text),
+            AppEvent::Notice(notice) => outcome.notice = notice,
+            _ => {}
+        }
+    }
+    outcome
 }
 
 /// How long the worker waits for a message before it polls: the configured interval, stretched
@@ -594,25 +653,8 @@ where
         }
     }
 
-    /// The status request: relative to the snapshot's canonical configs, or, without a
-    /// snapshot, to the legacy master.
-    fn status_input(&self) -> ScriptInput {
-        let desired: Desired = self
-            .snapshot
-            .types()
-            .filter_map(|(ty, entry)| {
-                let config = serde_json::from_value::<Config>(entry.canonical.clone()).ok()?;
-                Some((ty.to_string(), config))
-            })
-            .collect();
-        ScriptInput {
-            desired: (!desired.is_empty()).then_some(desired),
-            ..ScriptInput::default()
-        }
-    }
-
     fn read_status(&mut self) -> Res<Report> {
-        let input = self.status_input();
+        let input = status_input_for(&self.snapshot);
         self.call(|p| p.status_with(&input))
     }
 
@@ -2483,17 +2525,96 @@ mod tests {
         assert_eq!(secs, [1, 2, 5, 10]);
     }
 
+    fn persist_for_tests(snapshot: Snapshot, saved: &Rc<RefCell<Vec<Snapshot>>>) -> Persist {
+        let saved = Rc::clone(saved);
+        Persist {
+            snapshot,
+            save_state: Box::new(|_| Ok(())),
+            save_snapshot: Box::new(move |s| {
+                saved.borrow_mut().push(s.clone());
+                Ok(())
+            }),
+        }
+    }
+
     #[test]
-    fn sync_once_syncs_once_then_reports() {
+    fn sync_once_runs_one_check_through_the_planner() {
         let sim = Fake::with_world(world());
         pin(&sim, 104, "applications:new.desktop");
-        let report = sync_once(&sim).expect("syncs");
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let persist = persist_for_tests(agreed(), &saved);
+        let outcome = sync_once_with(|| Ok(sim.clone()), State::default(), persist);
+        assert!(outcome.errors.is_empty());
+        let report = outcome.report.expect("a status");
         assert!(report.is_all_in_sync());
+        assert!(sim.is_uniform(TASKS));
         assert_eq!(
-            sim.0.borrow().log,
-            ["status", "sync", "status"],
-            "the desired state comes from a status call first"
+            sim.launchers(179),
+            with(&BASE_L, "applications:new.desktop")
         );
+        assert_eq!(sim.count("sync"), 1);
+        let saved = saved.borrow();
+        assert!(saved.len() >= 2 && !saved.last().expect("saved").pending());
+    }
+
+    #[test]
+    fn sync_once_ignores_the_auto_sync_switch_but_not_the_planner() {
+        let sim = Fake::with_world(world());
+        let state = State {
+            auto_sync: false,
+            ..State::default()
+        };
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let outcome = sync_once_with(
+            || Ok(sim.clone()),
+            state,
+            persist_for_tests(agreed(), &saved),
+        );
+        assert!(outcome.report.is_some());
+        assert_eq!(sim.count("sync"), 0, "nothing to do");
+        assert!(saved.borrow().is_empty(), "snapshot untouched");
+    }
+
+    #[test]
+    fn sync_once_fails_fast_when_plasmashell_is_not_there() {
+        let started = Instant::now();
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let outcome = sync_once_with(
+            || Err::<Fake, _>(PlasmaError::NotRunning),
+            State::default(),
+            persist_for_tests(agreed(), &saved),
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(outcome.report.is_none());
+        assert!(outcome.errors.iter().any(|e| e.contains("not running")));
+    }
+
+    #[test]
+    fn sync_once_reports_a_conflict_notice() {
+        let sim = Fake::with_world(world());
+        pin(&sim, 104, "applications:one.desktop");
+        pin(&sim, 79, "applications:two.desktop");
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let outcome = sync_once_with(
+            || Ok(sim.clone()),
+            State::default(),
+            persist_for_tests(agreed(), &saved),
+        );
+        assert!(outcome.notice.is_some_and(|n| n.contains("Konflikt")));
+    }
+
+    #[test]
+    fn status_once_is_read_only_and_follows_the_snapshot() {
+        let sim = Fake::with_world(world());
+        pin(&sim, 104, "applications:new.desktop");
+        let report = status_once(&sim, &agreed()).expect("status");
+        assert_eq!(sim.0.borrow().log, ["status"]);
+        assert!(report.needs_sync(), "104 differs from the snapshot");
+        let input = sim.0.borrow().inputs[0].1.clone();
+        assert!(input.desired.is_some() && input.expect.is_none() && input.targets.is_none());
+        // without a snapshot the legacy master is the baseline
+        status_once(&sim, &Snapshot::default()).expect("status");
+        assert_eq!(sim.0.borrow().inputs[1].1, ScriptInput::default());
     }
 }
 
