@@ -1,0 +1,218 @@
+//! System tray icon (StatusNotifierItem) built on ksni.
+//!
+//! ksni runs on its own thread. Clicks are reported as [`UiCommand`]s; the
+//! returned [`TrayHandle`] updates icon and tooltip from any thread.
+
+use std::sync::mpsc::Sender;
+
+use ksni::blocking::{Handle, TrayMethods};
+use ksni::menu::{CheckmarkItem, StandardItem};
+use ksni::{MenuItem, Status, ToolTip, Tray};
+
+use crate::ui::UiCommand;
+
+/// Theme icon while auto-sync is on.
+const ICON_ACTIVE: &str = "emblem-synchronizing";
+/// Theme icon while auto-sync is off. A different icon instead of
+/// `Status::Passive`: Passive makes Plasma hide the item in the overflow
+/// popup, which would make the app hard to reach.
+const ICON_PAUSED: &str = "media-playback-paused";
+const TITLE: &str = "KDE Taskbar Sync";
+
+type Notify = Box<dyn Fn(UiCommand) + Send>;
+
+struct SyncTray {
+    auto_sync: bool,
+    status: String,
+    notify: Notify,
+}
+
+impl SyncTray {
+    fn send(&self, command: UiCommand) {
+        (self.notify)(command);
+    }
+}
+
+impl Tray for SyncTray {
+    fn id(&self) -> String {
+        "kdetaskbarsync".into()
+    }
+
+    fn title(&self) -> String {
+        TITLE.into()
+    }
+
+    fn status(&self) -> Status {
+        Status::Active
+    }
+
+    fn icon_name(&self) -> String {
+        if self.auto_sync {
+            ICON_ACTIVE
+        } else {
+            ICON_PAUSED
+        }
+        .into()
+    }
+
+    fn tool_tip(&self) -> ToolTip {
+        ToolTip {
+            title: TITLE.into(),
+            description: self.status.clone(),
+            icon_name: String::new(),
+            icon_pixmap: Vec::new(),
+        }
+    }
+
+    /// Left click.
+    fn activate(&mut self, _x: i32, _y: i32) {
+        self.send(UiCommand::ShowWindow);
+    }
+
+    fn menu(&self) -> Vec<MenuItem<Self>> {
+        vec![
+            StandardItem {
+                label: "Öffnen".into(),
+                icon_name: "window".into(),
+                activate: Box::new(|tray: &mut Self| tray.send(UiCommand::ShowWindow)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Jetzt syncen".into(),
+                icon_name: "view-refresh".into(),
+                activate: Box::new(|tray: &mut Self| tray.send(UiCommand::SyncNow)),
+                ..Default::default()
+            }
+            .into(),
+            CheckmarkItem {
+                label: "Automatisch syncen".into(),
+                checked: self.auto_sync,
+                activate: Box::new(|tray: &mut Self| {
+                    // Flip locally right away; the app confirms via set_auto_sync.
+                    tray.auto_sync = !tray.auto_sync;
+                    tray.send(UiCommand::SetAutoSync(tray.auto_sync));
+                }),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: "Beenden".into(),
+                icon_name: "application-exit".into(),
+                activate: Box::new(|tray: &mut Self| tray.send(UiCommand::Quit)),
+                ..Default::default()
+            }
+            .into(),
+        ]
+    }
+}
+
+/// Cloneable handle to the running tray icon, usable from any thread.
+#[derive(Clone)]
+pub struct TrayHandle {
+    handle: Handle<SyncTray>,
+}
+
+impl TrayHandle {
+    /// Starts the tray on its own thread. Clicks are sent to `commands`,
+    /// converted via `T::from(UiCommand)`.
+    pub fn spawn<T>(auto_sync: bool, commands: Sender<T>) -> Result<Self, ksni::Error>
+    where
+        T: From<UiCommand> + Send + 'static,
+    {
+        let tray = SyncTray {
+            auto_sync,
+            status: String::new(),
+            // A send only fails if the receiver is gone, i.e. the app is shutting down.
+            notify: Box::new(move |command| {
+                let _ = commands.send(command.into());
+            }),
+        };
+        let handle = tray.spawn()?;
+        Ok(Self { handle })
+    }
+
+    /// Reflects the auto-sync state in the menu checkmark and the icon.
+    pub fn set_auto_sync(&self, on: bool) {
+        self.handle.update(|tray| tray.auto_sync = on);
+    }
+
+    /// Sets the tooltip body: a short status or the last error.
+    pub fn set_status(&self, text: &str) {
+        self.handle.update(|tray| tray.status = text.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    fn tray(auto_sync: bool) -> (SyncTray, mpsc::Receiver<UiCommand>) {
+        let (tx, rx) = mpsc::channel();
+        let tray = SyncTray {
+            auto_sync,
+            status: String::new(),
+            notify: Box::new(move |command| {
+                let _ = tx.send(command);
+            }),
+        };
+        (tray, rx)
+    }
+
+    /// Runs the activate callback of the menu entry at `index`.
+    fn click(tray: &mut SyncTray, index: usize) {
+        match tray.menu().remove(index) {
+            MenuItem::Standard(item) => (item.activate)(tray),
+            MenuItem::Checkmark(item) => (item.activate)(tray),
+            _ => panic!("menu entry {index} is not clickable"),
+        }
+    }
+
+    #[test]
+    fn left_click_shows_window() {
+        let (mut tray, rx) = tray(true);
+        tray.activate(0, 0);
+        assert_eq!(rx.try_recv(), Ok(UiCommand::ShowWindow));
+    }
+
+    #[test]
+    fn menu_entries_send_commands() {
+        let (mut tray, rx) = tray(true);
+        click(&mut tray, 0);
+        click(&mut tray, 1);
+        click(&mut tray, 4);
+        assert_eq!(rx.try_recv(), Ok(UiCommand::ShowWindow));
+        assert_eq!(rx.try_recv(), Ok(UiCommand::SyncNow));
+        assert_eq!(rx.try_recv(), Ok(UiCommand::Quit));
+    }
+
+    #[test]
+    fn auto_sync_checkmark_toggles_and_notifies() {
+        let (mut tray, rx) = tray(true);
+        click(&mut tray, 2);
+        assert!(!tray.auto_sync);
+        assert_eq!(rx.try_recv(), Ok(UiCommand::SetAutoSync(false)));
+        click(&mut tray, 2);
+        assert_eq!(rx.try_recv(), Ok(UiCommand::SetAutoSync(true)));
+    }
+
+    #[test]
+    fn icon_and_checkmark_follow_auto_sync() {
+        let (on, _rx) = tray(true);
+        let (off, _rx2) = tray(false);
+        assert_eq!(on.icon_name(), ICON_ACTIVE);
+        assert_eq!(off.icon_name(), ICON_PAUSED);
+        assert!(matches!(&on.menu()[2], MenuItem::Checkmark(c) if c.checked));
+        assert!(matches!(&off.menu()[2], MenuItem::Checkmark(c) if !c.checked));
+    }
+
+    #[test]
+    fn tooltip_shows_status() {
+        let (mut tray, _rx) = tray(true);
+        tray.status = "Fehler: plasmashell nicht erreichbar".into();
+        assert_eq!(tray.tool_tip().description, tray.status);
+    }
+}

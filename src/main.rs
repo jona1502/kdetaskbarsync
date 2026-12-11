@@ -12,6 +12,8 @@ mod state;
 mod watcher;
 // UI layer: not wired up yet, see examples/ui_demo.rs for a standalone demo.
 #[allow(dead_code)]
+mod tray;
+#[allow(dead_code)]
 mod ui;
 
 fn main() {
