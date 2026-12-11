@@ -1,9 +1,11 @@
 // kdetaskbarsync: status / sync of widget [General] config from the panel on screen 0 to all other panels.
-// Embedded via include_str! by the Rust app; the caller prepends exactly one line:  var MODE = "status";  or  var MODE = "sync";
+// Embedded via include_str! by the Rust app; the caller prepends exactly one line:  var MODE = "status";  or  "sync";  or  "prepare_reorder";
+// "prepare_reorder" (step 1 of the reorder workaround): for ordered lists that differ from master only in order, write master's
+// list minus the entries whose index differs (nothing else is touched); the caller waits, then runs "sync" to write the full list.
 // Prints exactly one JSON object.  Wrapped in an IIFE so nothing leaks into plasmashell's global scope.
 (function () {
     var mode = (typeof MODE === "undefined") ? "status" : MODE;
-    if (mode !== "status" && mode !== "sync") throw new Error("MODE must be 'status' or 'sync', got " + mode);
+    if (mode !== "status" && mode !== "sync" && mode !== "prepare_reorder") throw new Error("MODE must be 'status', 'sync' or 'prepare_reorder', got " + mode);
     var WATCHED = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager", "org.kde.plasma.systemtray"];
     // Keys that are StringList in the applets' main.xml (cannot be read from disk here: schemas are compiled in).
     // Tray lists are sets (order irrelevant), launchers/blacklists keep their order.
@@ -57,7 +59,7 @@
                     var ro = false;   // same members, different order (the taskmanager does not apply pure reorders live)
                     if (me.list && tcmp.list && !me.set && me.v.length === tcmp.v.length)
                         ro = JSON.stringify(me.v.slice().sort()) === JSON.stringify(tcmp.v.slice().sort());
-                    out.push({ key: k, action: "write", list: me.list, value: me.v, reorderOnly: ro });
+                    out.push({ key: k, action: "write", list: me.list, value: me.v, reorderOnly: ro, old: tcmp.v });
                 }
             } else if (te && !isEmpty(te)) {
                 // master lacks the key, target has a non-empty value
@@ -117,6 +119,18 @@
                         r.status = "differs";
                         r.diffKeys = [];
                         for (var di = 0; di < d.length; di++) r.diffKeys.push(d[di].key);
+                    }
+                    if (mode === "prepare_reorder") {
+                        w.currentConfigGroup = ["General"];
+                        for (di = 0; di < d.length; di++) {
+                            if (!d[di].reorderOnly) continue;
+                            var keep = [];   // master entries that already sit at their master index
+                            for (var ki = 0; ki < d[di].value.length; ki++) if (d[di].old[ki] === d[di].value[ki]) keep.push(d[di].value[ki]);
+                            w.writeConfig(d[di].key, keep);
+                            r.changedKeys.push(d[di].key);
+                            if (!r.reorderOnlyKeys) r.reorderOnlyKeys = [];
+                            r.reorderOnlyKeys.push(d[di].key);
+                        }
                     }
                     if (mode === "sync" && d.length) {
                         w.currentConfigGroup = ["General"];

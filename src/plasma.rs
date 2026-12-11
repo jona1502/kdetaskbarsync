@@ -90,6 +90,10 @@ pub enum Mode {
     Status,
     /// Write differing values to the other panels.
     Sync,
+    /// First step of the reorder workaround: for lists that differ from the master only in
+    /// order, write the master list without the moved entries (see `sync.js`).
+    #[serde(rename = "prepare_reorder")]
+    PrepareReorder,
 }
 
 /// Outcome for one widget type on one panel.
@@ -113,6 +117,7 @@ impl Mode {
         match self {
             Self::Status => "status",
             Self::Sync => "sync",
+            Self::PrepareReorder => "prepare_reorder",
         }
     }
 }
@@ -282,6 +287,18 @@ impl Report {
     }
 }
 
+/// What the app core needs from plasmashell. [`Plasma`] is the real implementation;
+/// tests substitute a fake with canned reports.
+pub trait PlasmaApi {
+    /// Read-only: compares all panels against the master.
+    fn status(&self) -> Result<Report, PlasmaError>;
+    /// Writes differing values from the master to the other panels.
+    fn sync(&self) -> Result<Report, PlasmaError>;
+    /// Reorder workaround step 1. Widgets it touched have `reorder_only_keys` set
+    /// (see [`Report::has_reorder_only`]); the full list must be written (`sync`) later.
+    fn prepare_reorder(&self) -> Result<Report, PlasmaError>;
+}
+
 /// Client for plasmashell's scripting interface; holds one session-bus connection.
 pub struct Plasma {
     conn: Connection,
@@ -292,16 +309,6 @@ impl Plasma {
     pub fn connect() -> Result<Self, PlasmaError> {
         let conn = Connection::session().map_err(PlasmaError::Connection)?;
         Ok(Self { conn })
-    }
-
-    /// Read-only: compares all panels against the master.
-    pub fn status(&self) -> Result<Report, PlasmaError> {
-        self.run(Mode::Status)
-    }
-
-    /// Writes differing values from the master to the other panels.
-    pub fn sync(&self) -> Result<Report, PlasmaError> {
-        self.run(Mode::Sync)
     }
 
     fn run(&self, mode: Mode) -> Result<Report, PlasmaError> {
@@ -325,6 +332,20 @@ impl Plasma {
     }
 }
 
+impl PlasmaApi for Plasma {
+    fn status(&self) -> Result<Report, PlasmaError> {
+        self.run(Mode::Status)
+    }
+
+    fn sync(&self) -> Result<Report, PlasmaError> {
+        self.run(Mode::Sync)
+    }
+
+    fn prepare_reorder(&self) -> Result<Report, PlasmaError> {
+        self.run(Mode::PrepareReorder)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +359,13 @@ mod tests {
             .iter()
             .find(|w| w.panel == panel && w.widget_type.ends_with(ty))
             .expect("result present in fixture")
+    }
+
+    #[test]
+    fn prepare_reorder_mode_parses() {
+        let json = MINIMAL.replace("\"mode\":\"status\"", "\"mode\":\"prepare_reorder\"");
+        let r = Report::parse(&json).expect("parses");
+        assert_eq!(r.mode, Mode::PrepareReorder);
     }
 
     #[test]
@@ -463,6 +491,8 @@ mod tests {
         let sync = build_script(Mode::Sync);
         assert!(sync.starts_with("var MODE = \"sync\";\n"));
         assert!(sync[sync.find('\n').unwrap_or(0) + 1..] == *SYNC_JS);
+        let prep = build_script(Mode::PrepareReorder);
+        assert!(prep.starts_with("var MODE = \"prepare_reorder\";\n"));
     }
 
     #[test]
