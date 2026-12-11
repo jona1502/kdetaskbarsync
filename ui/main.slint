@@ -8,6 +8,7 @@ export struct RowData {
     screen: string,
     taskbar: CellState,
     tray: CellState,
+    launcher: CellState,
 }
 
 // Table cell showing one CellState with a symbol and a color.
@@ -30,8 +31,8 @@ component StateCell inherits Text {
 
 export component MainWindow inherits Window {
     title: "KDE Taskbar Sync";
-    min-width: 420px;
-    preferred-width: 460px;
+    min-width: 520px;
+    preferred-width: 560px;
     min-height: 340px;
 
     in property <string> master-label;
@@ -50,9 +51,10 @@ export component MainWindow inherits Window {
     callback autostart-toggled(bool);
 
     // Column widths shared by header and rows.
-    property <length> col-panel: 70px;
-    property <length> col-screen: 70px;
-    property <length> col-taskbar: 130px;
+    property <length> col-panel: 60px;
+    property <length> col-screen: 60px;
+    property <length> col-taskbar: 120px;
+    property <length> col-tray: 120px;
 
     VerticalLayout {
         padding: 16px;
@@ -72,7 +74,8 @@ export component MainWindow inherits Window {
                 Text { text: "Panel"; width: root.col-panel; font-weight: 600; }
                 Text { text: "Screen"; width: root.col-screen; font-weight: 600; }
                 Text { text: "Taskleiste"; width: root.col-taskbar; font-weight: 600; }
-                Text { text: "Tray"; horizontal-stretch: 1; font-weight: 600; }
+                Text { text: "Tray"; width: root.col-tray; font-weight: 600; }
+                Text { text: "Starter"; horizontal-stretch: 1; font-weight: 600; }
             }
             Rectangle { height: 1px; background: Palette.border; }
             for row in root.rows: HorizontalLayout {
@@ -80,7 +83,8 @@ export component MainWindow inherits Window {
                 Text { text: row.panel; width: root.col-panel; vertical-alignment: center; }
                 Text { text: row.screen; width: root.col-screen; vertical-alignment: center; }
                 StateCell { state: row.taskbar; width: root.col-taskbar; }
-                StateCell { state: row.tray; horizontal-stretch: 1; }
+                StateCell { state: row.tray; width: root.col-tray; }
+                StateCell { state: row.launcher; horizontal-stretch: 1; }
             }
             if root.rows.length == 0: Text {
                 text: "Keine Panels gefunden";

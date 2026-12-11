@@ -16,7 +16,7 @@ mod generated {
     slint::include_modules!();
 }
 
-/// State of one table cell (taskbar or tray of a panel).
+/// State of one table cell (taskbar, tray or launcher of a panel).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellState {
     /// This panel is the master; it is the reference for all others.
@@ -38,6 +38,7 @@ pub struct RowView {
     pub screen: String,
     pub taskbar: CellState,
     pub tray: CellState,
+    pub launcher: CellState,
 }
 
 /// Everything the window displays. Sent as a whole on every update.
@@ -209,6 +210,7 @@ impl From<RowView> for generated::RowData {
             screen: row.screen.into(),
             taskbar: row.taskbar.into(),
             tray: row.tray.into(),
+            launcher: row.launcher.into(),
         }
     }
 }
@@ -224,12 +226,14 @@ mod tests {
             screen: "1".into(),
             taskbar: CellState::InSync,
             tray: CellState::Differs,
+            launcher: CellState::Master,
         };
         let data = generated::RowData::from(row);
         assert_eq!(data.panel.as_str(), "104");
         assert_eq!(data.screen.as_str(), "1");
         assert_eq!(data.taskbar, generated::CellState::InSync);
         assert_eq!(data.tray, generated::CellState::Differs);
+        assert_eq!(data.launcher, generated::CellState::Master);
     }
 
     #[test]

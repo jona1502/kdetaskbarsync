@@ -37,6 +37,7 @@ pub fn rows(report: &Report) -> Vec<RowView> {
             screen: row.screen.to_string(),
             taskbar: cell_state(row.taskbar),
             tray: cell_state(row.tray),
+            launcher: cell_state(row.launcher),
         })
         .collect()
 }
@@ -252,6 +253,7 @@ mod tests {
             screen: screen.into(),
             taskbar,
             tray,
+            launcher: CellState::Missing,
         }
     }
 
