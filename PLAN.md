@@ -114,10 +114,13 @@ ui/
 
 ### Phase 0 – Machbarkeit (kein Rust)
 `sync.js` schreiben und mit `busctl` von Hand an plasmashell testen:
-- [ ] Panels, Screens und die Config von Taskleiste und Tray auslesen
-- [ ] Prüfen, ob Screen 0 zuverlässig der Hauptmonitor ist
-- [ ] Tray und Taskleiste von Screen 0 auf die anderen Panels schreiben. Wird es live sichtbar?
-- [ ] Messen, wie schnell plasmashell die appletsrc nach einer Änderung speichert. Taugt inotify als Auslöser, oder müssen wir regelmäßig abfragen?
+- [x] Panels, Screens und die Config von Taskleiste und Tray auslesen
+- [x] Prüfen, ob Screen 0 zuverlässig der Hauptmonitor ist
+- [x] Taskleiste von Screen 0 auf die anderen Panels schreiben: wirkt live (Reorder-Quirk beachten).
+- [ ] Tray von Screen 0 auf die anderen Panels schreiben: **offen**, nicht live getestet, weil die Trays auf Screen 1 und 2 während Phase 0 verschwunden sind (Ursache unbekannt).
+- [x] Messen, wie schnell plasmashell die appletsrc nach einer Änderung speichert. Taugt inotify als Auslöser, oder müssen wir regelmäßig abfragen? Ergebnis: ca. 20–30 ms, inotify taugt.
+
+Details: [docs/phase0-findings.md](docs/phase0-findings.md)
 
 ### Phase 1 – Rust-Kern
 - [ ] `plasma.rs`: Skript über zbus ausführen, `status` und `sync`
@@ -136,7 +139,9 @@ ui/
 
 ## Offene Punkte / Risiken
 
-- **Speicherverzögerung:** Speichert plasmashell die appletsrc zu träge, muss die App stattdessen regelmäßig abfragen (Fallback: Abfrage per Skript alle paar Sekunden).
+- **Speicherverzögerung:** Gemessen: plasmashell ersetzt die appletsrc atomar ca. 20–30 ms nach `writeConfig`. inotify auf dem Verzeichnis (atomarer Austausch = neuer Inode) genügt, kein Polling nötig.
+- **Reorder-Quirk:** Eine reine Umsortierung der Launcher wirkt nicht live. Workaround: Liste ohne die verschobenen Einträge schreiben, ca. 10 s warten, volle Liste schreiben. `sync.js` meldet das über `reorderOnlyKeys`, die Rust-Seite muss den Zwei-Schritt umsetzen.
+- **Fehlende Trays:** Die Trays auf Screen 1 und 2 sind während Phase 0 verschwunden (Ursache unbekannt). Der Tray-Schreibpfad ist ungetestet.
 - **Activities:** Launcher können an bestimmte Activities gebunden sein. Die Strings werden unverändert übernommen. Ist das so richtig?
 - **Ausschluss einzelner Keys:** Will man z. B. „nur Fenster dieses Bildschirms“ pro Monitor unterschiedlich haben? Vorerst nicht vorgesehen, später eventuell als Konfiguration.
 - **Look:** Standard-Slint-Style oder Qt-Backend mit Breeze-Style?
@@ -147,6 +152,6 @@ ui/
 |---|---|---|---|
 | 179 | 0 (Master) | ✅ | ✅ |
 | 104 | 1 | ✅ | ✅ |
-| 79 | 2 | – | ✅ |
+| 79 | 2 | ✅ (icontasks 82) | ✅ |
 
 Die Trays weichen bereits voneinander ab (z. B. `obs`, `indicator-solaar` in `hiddenItems`).
