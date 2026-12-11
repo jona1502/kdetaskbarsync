@@ -360,7 +360,97 @@ fn plan_type(ctx: &Ctx<'_>, t: &str, parts: &[Part<'_>]) -> TypePlan {
             },
         };
     }
-    bootstrap(ctx, t, parts)
+    plan_any(ctx, t, parts)
+}
+
+/// Mode `Any`: detect which panel changed relative to the snapshot.
+fn plan_any(ctx: &Ctx<'_>, t: &str, parts: &[Part<'_>]) -> TypePlan {
+    let entry = ctx.input.snapshot.type_entry(t);
+    let base = entry.and_then(|e| serde_json::from_value::<Config>(e.canonical.clone()).ok());
+    let (Some(entry), Some(base)) = (entry, base) else {
+        return bootstrap(ctx, t, parts);
+    };
+    if !parts.iter().any(|p| entry.members.contains(&p.widget)) {
+        return bootstrap(ctx, t, parts);
+    }
+    if ctx.input.snapshot.pending() {
+        return finish(
+            ctx,
+            t,
+            parts,
+            base,
+            Source::Canonical,
+            &[],
+            Reason::Recovery,
+            None,
+        );
+    }
+
+    let base_canon = base.canon();
+    let changed: Vec<&Part<'_>> = parts
+        .iter()
+        .filter(|p| {
+            p.canon != base_canon && entry.members.contains(&p.widget) && !ctx.is_recent(p.widget)
+        })
+        .collect();
+    let Some(first) = changed.first() else {
+        // Nobody changed: new, returning or echoing widgets get the canonical config.
+        return finish(
+            ctx,
+            t,
+            parts,
+            base,
+            Source::Canonical,
+            &[],
+            Reason::Reassert,
+            None,
+        );
+    };
+    let sources: Vec<u32> = changed.iter().map(|p| p.widget).collect();
+    if changed.iter().all(|p| p.canon == first.canon) {
+        let reason = if changed.len() == 1 {
+            Reason::SingleSource
+        } else {
+            Reason::SameChange
+        };
+        if let Some(part) = ctx.preferred(changed.iter().copied()) {
+            return finish(
+                ctx,
+                t,
+                parts,
+                part.config.clone(),
+                Source::Panel(part.panel),
+                &sources,
+                reason,
+                None,
+            );
+        }
+    }
+    resolve_conflict(ctx, t, parts, &base, &changed)
+}
+
+/// Several panels changed differently.
+fn resolve_conflict(
+    ctx: &Ctx<'_>,
+    t: &str,
+    parts: &[Part<'_>],
+    _base: &Config,
+    changed: &[&Part<'_>],
+) -> TypePlan {
+    let sources: Vec<u32> = changed.iter().map(|p| p.widget).collect();
+    match ctx.preferred(changed.iter().copied()) {
+        Some(part) => finish(
+            ctx,
+            t,
+            parts,
+            part.config.clone(),
+            Source::Panel(part.panel),
+            &sources,
+            Reason::Conflict,
+            None,
+        ),
+        None => unreachable_empty(t),
+    }
 }
 
 /// No usable snapshot: all agree means adopt, otherwise the preferred panel wins once.
