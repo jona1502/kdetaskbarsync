@@ -7,6 +7,8 @@
 
 mod app;
 mod autostart;
+#[allow(dead_code)] // wired up by the following commits
+mod config;
 mod fsutil;
 mod icons;
 mod instance;
