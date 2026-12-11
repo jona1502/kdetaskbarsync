@@ -806,6 +806,103 @@ mod tests {
         eprintln!("{report:#?}");
     }
 
+    /// Needs a running plasmashell. Exercises DESIRED/EXPECT/TARGETS against the live panels
+    /// but only ever allows writes to panels that are NOT on screen 0, and only where nothing
+    /// is expected to change: the panels are already in sync, the wrong-fingerprint and
+    /// empty-targets runs carry a deliberately different desired state that must be refused.
+    /// If a guard failed, the bogus launcher would show up on the target panel; run `--sync`.
+    /// Run with `cargo test live_desired -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a live plasmashell session; writes (expected: none) to panels off screen 0"]
+    fn live_desired_write_guards() {
+        use crate::config::Value;
+        const ICON: &str = "org.kde.plasma.icontasks";
+        let plasma = Plasma::connect().expect("session bus");
+        let status = plasma.status().expect("status");
+        let desired = status.desired_from_master();
+        assert!(desired.contains_key(ICON));
+        let targets: Vec<u32> = status
+            .results
+            .iter()
+            .filter(|w| w.screen > 0)
+            .map(|w| w.panel)
+            .collect();
+        assert!(!targets.is_empty(), "needs a panel on another screen");
+        let target = *targets.first().expect("non-empty");
+        let target_widget = status
+            .results
+            .iter()
+            .find(|w| w.panel == target && w.widget_type == ICON)
+            .expect("icontasks on the target panel");
+        let fp_before = target_widget.fp.clone();
+        let widget_id = target_widget.widget.expect("widget id");
+
+        // 1. the real desired state, restricted to non-primary panels: already in sync, no writes
+        let input = ScriptInput {
+            desired: Some(desired.clone()),
+            targets: Some(targets.clone()),
+            ..ScriptInput::default()
+        };
+        let report = plasma.sync_with(&input).expect("sync with desired");
+        eprintln!("sync with real desired: {report:#?}");
+        assert!(report.primary.is_some());
+        assert!(
+            report
+                .results
+                .iter()
+                .all(|w| w.changed_keys.is_empty() && !w.stale),
+            "nothing may be written when the panels are in sync"
+        );
+        let screen0 = report.results.iter().filter(|w| w.screen == 0);
+        assert!(screen0.clone().count() > 0 && screen0.clone().all(|w| w.status == Status::InSync));
+
+        // 2. a different desired state with a wrong EXPECT: the widget must be refused as stale
+        let mut bogus = desired.clone();
+        if let Some(entry) = bogus
+            .get_mut(ICON)
+            .and_then(|c| c.vals.get_mut("launchers"))
+            && let Value::List(items) = &mut entry.v
+        {
+            items.push("applications:kdetaskbarsync-live-test.desktop".into());
+        } else {
+            panic!("launchers is a list");
+        }
+        let input = ScriptInput {
+            desired: Some(bogus.clone()),
+            expect: Some(BTreeMap::from([(widget_id, "{}".to_string())])),
+            targets: Some(vec![target]),
+        };
+        let report = plasma.sync_with(&input).expect("sync with stale expect");
+        let result = report
+            .results
+            .iter()
+            .find(|w| w.widget == Some(widget_id))
+            .expect("result for the target widget");
+        eprintln!("stale run result: {result:#?}");
+        assert!(result.stale, "wrong fp must be reported as stale");
+        assert!(result.changed_keys.is_empty());
+        assert_eq!(result.status, Status::Differs);
+
+        // 3. the same with no targets at all: reported, not written
+        let input = ScriptInput {
+            desired: Some(bogus),
+            targets: Some(Vec::new()),
+            ..ScriptInput::default()
+        };
+        let report = plasma.sync_with(&input).expect("sync with empty targets");
+        assert!(report.results.iter().all(|w| w.changed_keys.is_empty()));
+        assert!(report.results.iter().any(|w| w.not_targeted));
+
+        // the panel is unchanged
+        let after = plasma.status().expect("status");
+        let fp_after = after
+            .results
+            .iter()
+            .find(|w| w.widget == Some(widget_id))
+            .and_then(|w| w.fp.clone());
+        assert_eq!(fp_after, fp_before);
+    }
+
     /// Needs only a session bus: a call to a missing service must classify as `NotRunning`.
     #[test]
     #[ignore = "needs a session bus"]
