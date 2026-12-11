@@ -40,6 +40,8 @@ Kleine Tray-App für KDE Plasma 6, die **angepinnte Programme der Taskleiste** u
 - **Jetzt syncen:** synchronisiert sofort, auch wenn Auto-Sync aus ist.
 - **Automatisch syncen:** An = Änderungen werden erkannt und sofort synchronisiert. Aus = die App zeigt nur den Status an.
 - **Mit Plasma starten:** legt `~/.config/autostart/kdetaskbarsync.desktop` an oder entfernt sie.
+- **Zuletzt gesynct** zeigt das Alter („vor 5 s“, „vor 3 min“) statt einer Uhrzeit: Die Standardbibliothek kennt keine lokale Zeitzone, und dafür eine Crate oder einen Subprozess aufzunehmen lohnt sich nicht. Ein `slint::Timer` aktualisiert den Text alle 5 s.
+- **Einzelinstanz:** Ein zweiter Start ruft `Show` auf der laufenden Instanz auf (D-Bus-Name `io.github.jona1502.KdeTaskbarSync`) und beendet sich mit Exit 0.
 - Fenster schließen = nur verstecken, die App bleibt im Tray. Beendet wird sie nur über „Beenden“.
 - Der Zustand von Auto-Sync wird in `~/.config/kdetaskbarsync/state` gespeichert.
 
@@ -103,7 +105,12 @@ src/
   plasma.rs     D-Bus → evaluateScript, JSON parsen
   sync.js       Status-/Klon-Skript (per include_str! eingebettet)
   watcher.rs    inotify + Debounce
+  app.rs        Worker-Thread: Status, Sync, Retry, Auto-Sync
   tray.rs       ksni-Icon und Menü
+  ui.rs         Slint-Fenster, ViewState und UiCommand
+  view.rs       AppEvent → ViewState/Tooltip (reine Funktionen, getestet)
+  tray_app.rs   verdrahtet Tray, Fenster, Worker, Watcher (Standardstart)
+  instance.rs   Einzelinstanz über den D-Bus-Namen io.github.jona1502.KdeTaskbarSync
   autostart.rs  .desktop-Eintrag anlegen/entfernen
   state.rs      Auto-Sync-Zustand speichern
 ui/
@@ -128,14 +135,14 @@ Details: [docs/phase0-findings.md](docs/phase0-findings.md)
 - [x] Einfacher Start auf der Kommandozeile mit Logging
 
 ### Phase 2 – Tray & Fenster
-- [ ] `ksni`-Icon mit Menü
-- [ ] Slint-Fenster mit Statustabelle, „Jetzt syncen“ und Schalter für Auto-Sync
-- [ ] Zustand von Auto-Sync speichern
+- [x] `ksni`-Icon mit Menü
+- [x] Slint-Fenster mit Statustabelle, „Jetzt syncen“ und Schalter für Auto-Sync
+- [x] Zustand von Auto-Sync speichern
 
 ### Phase 3 – Autostart & Verteilung
-- [ ] Schalter „Mit Plasma starten“
-- [ ] Installation nach `~/.local/bin`
-- [ ] Optional: PKGBUILD fürs AUR
+- [x] Schalter „Mit Plasma starten“
+- [x] Installation nach `~/.local/bin` (Anleitung im README)
+- [x] Optional: PKGBUILD fürs AUR (`packaging/arch/PKGBUILD`)
 
 ## Offene Punkte / Risiken
 

@@ -9,11 +9,14 @@ Der Sync läuft nur in eine Richtung. Änderungen auf Nebenmonitoren werden übe
 - Tray-Icon: Linksklick öffnet das Fenster. Menü: Öffnen, Jetzt syncen, Automatisch syncen, Beenden.
 - Fenster mit Status-Tabelle je Panel und dem Button „Jetzt syncen“.
 - Schalter „Automatisch syncen“ und „Mit Plasma starten“ (Autostart).
+- „Zuletzt gesynct“ zeigt das Alter („vor 5 s“) statt einer Uhrzeit.
+- Läuft nur einmal: Ein zweiter Start öffnet das Fenster der laufenden Instanz.
 
 ## Bedienung per Kommandozeile
 
 ```
-kdetaskbarsync            # Tray-App starten
+kdetaskbarsync            # Tray-App starten (ein zweiter Start öffnet nur das Fenster der laufenden App)
+kdetaskbarsync --headless # ohne Tray und Fenster, Log auf stderr (Ende mit SIGTERM)
 kdetaskbarsync --status   # Status als Tabelle; Exit 0 = synchron, 1 = weicht ab, 2 = Fehler
 kdetaskbarsync --sync     # einmal syncen und beenden
 kdetaskbarsync --help
