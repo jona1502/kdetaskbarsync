@@ -42,10 +42,10 @@ cargo build --release
 install -Dm755 target/release/kdetaskbarsync ~/.local/bin/kdetaskbarsync
 ```
 
-Arch Linux (stabiles Release-Paket): Das Paket `kdetaskbarsync-0.1.0-1-x86_64.pkg.tar.zst` vom GitHub-Release herunterladen und installieren:
+Arch Linux (stabiles Release-Paket): Das Paket `kdetaskbarsync-0.2.0-1-x86_64.pkg.tar.zst` vom GitHub-Release herunterladen und installieren:
 
 ```
-sudo pacman -U kdetaskbarsync-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U kdetaskbarsync-0.2.0-1-x86_64.pkg.tar.zst
 ```
 
 Oder selbst bauen und installieren:
