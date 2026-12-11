@@ -158,6 +158,27 @@ fn run_status() -> u8 {
     }
 }
 
+fn run_sync() -> u8 {
+    let result = Plasma::connect().and_then(|plasma| {
+        app::sync_once(&plasma, app::REORDER_WAIT, || {
+            eprintln!(
+                "kdetaskbarsync: Reihenfolge wird in zwei Schritten angewendet, warte {} s ...",
+                app::REORDER_WAIT.as_secs()
+            );
+        })
+    });
+    match result {
+        Ok(report) => {
+            print!("{}", render_table(&report));
+            exit_code_for(&report)
+        }
+        Err(e) => {
+            eprintln!("kdetaskbarsync: {e}");
+            EXIT_ERROR
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let command = match parse_args(std::env::args().skip(1)) {
         Ok(c) => c,
@@ -176,7 +197,8 @@ fn main() -> ExitCode {
             EXIT_IN_SYNC
         }
         Command::Status => run_status(),
-        Command::Sync | Command::Daemon => {
+        Command::Sync => run_sync(),
+        Command::Daemon => {
             eprintln!("kdetaskbarsync: not implemented yet");
             EXIT_ERROR
         }
