@@ -55,15 +55,21 @@ pub enum AppEvent {
 pub struct Timing {
     /// Delays between connection/call retries; the last one repeats.
     pub backoff: Vec<Duration>,
+    /// Pause between the two writes of the reorder workaround (2 s proved unreliable).
+    pub reorder_wait: Duration,
 }
 
 impl Default for Timing {
     fn default() -> Self {
         Timing {
             backoff: [1, 2, 5, 10].map(Duration::from_secs).to_vec(),
+            reorder_wait: REORDER_WAIT,
         }
     }
 }
+
+/// Default pause of the reorder workaround, see [`Timing::reorder_wait`].
+pub const REORDER_WAIT: Duration = Duration::from_secs(10);
 
 /// Automatic syncs in a row that did not make the status clean before we stop trying.
 /// Protects against a write that never converges (every write triggers a new config event).
@@ -249,7 +255,18 @@ where
     }
 
     /// Writes the master's values to the other panels and returns the status afterwards.
+    ///
+    /// The taskmanager ignores a pure reorder of `launchers` (Phase 0), so first
+    /// `prepare_reorder` writes the lists without the moved entries; after a pause the normal
+    /// sync adds them back, which is applied live. We prepare *before* syncing because only
+    /// then the old order is still known. `Shutdown` interrupts the pause; other messages
+    /// are queued and handled afterwards (our own writes just yield "in sync" then).
     fn sync_cycle(&mut self) -> Res<Report> {
+        let prepared = self.call(|p| p.prepare_reorder())?;
+        if prepared.has_reorder_only() {
+            let pause = self.timing.reorder_wait;
+            self.wait(pause)?;
+        }
         let done = self.call(|p| p.sync())?;
         self.last_sync = Some(SystemTime::now());
         if let Some(first) = done.errors.first() {
