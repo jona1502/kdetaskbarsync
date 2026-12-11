@@ -5,10 +5,10 @@
 // Not covered by tests yet; remove once the logic is complete.
 #![cfg_attr(test, allow(dead_code))]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
-use crate::config::{Canon, Config};
+use crate::config::{Canon, Config, Entry, Value};
 use crate::plasma::{Primary, Report, Status, WidgetResult};
 use crate::snapshot::Snapshot;
 
@@ -429,28 +429,149 @@ fn plan_any(ctx: &Ctx<'_>, t: &str, parts: &[Part<'_>]) -> TypePlan {
     resolve_conflict(ctx, t, parts, &base, &changed)
 }
 
-/// Several panels changed differently.
+/// Several panels changed differently: resolve key by key.
 fn resolve_conflict(
     ctx: &Ctx<'_>,
     t: &str,
     parts: &[Part<'_>],
-    _base: &Config,
+    base: &Config,
     changed: &[&Part<'_>],
 ) -> TypePlan {
+    let (desired, conflicts) = merge(ctx, base, changed);
+    let reason = if conflicts.is_empty() {
+        Reason::Merged
+    } else {
+        Reason::Conflict
+    };
+    let panels: Vec<u32> = changed.iter().map(|p| p.panel).collect();
     let sources: Vec<u32> = changed.iter().map(|p| p.widget).collect();
-    match ctx.preferred(changed.iter().copied()) {
-        Some(part) => finish(
-            ctx,
-            t,
-            parts,
-            part.config.clone(),
-            Source::Panel(part.panel),
-            &sources,
-            Reason::Conflict,
-            None,
-        ),
-        None => unreachable_empty(t),
+    let notice = conflict_notice(t, &conflicts);
+    finish(
+        ctx,
+        t,
+        parts,
+        desired,
+        Source::Merged(panels),
+        &sources,
+        reason,
+        notice,
+    )
+}
+
+/// A key that several changed panels set differently.
+struct Conflict {
+    /// Panels whose value for the key lost.
+    losers: Vec<u32>,
+    /// The winner is the primary panel (else the lowest screen).
+    by_primary: bool,
+}
+
+fn values<'c>(canon: &'c Canon, key: &str) -> &'c [String] {
+    canon.0.get(key).map_or(&[], Vec::as_slice)
+}
+
+/// Per-key resolution of several changed panels against the canonical `base`.
+///
+/// * set-lists: 3-way merge, `(base + added by any) - removed by any`, never a conflict;
+/// * everything else: the one panel that changed the key wins; if several changed it
+///   differently the primary panel wins, else the lowest (screen, panel).
+///
+/// Values are the raw strings of the panel they come from.
+fn merge(ctx: &Ctx<'_>, base: &Config, changed: &[&Part<'_>]) -> (Config, Vec<Conflict>) {
+    let base_canon = base.canon();
+    let mut keys: Vec<String> = base.keys.clone();
+    for p in changed {
+        for k in p.config.vals.keys().chain(&p.config.keys) {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
     }
+    let mut out = Config::default();
+    let mut conflicts = Vec::new();
+    for key in &keys {
+        let base_values = values(&base_canon, key);
+        let movers: Vec<&Part<'_>> = changed
+            .iter()
+            .copied()
+            .filter(|p| values(&p.canon, key) != base_values)
+            .collect();
+        let entry = if movers.is_empty() {
+            base.vals.get(key).cloned()
+        } else if is_set_key(base, &movers, key) {
+            Some(merge_set(base_values, &movers, key))
+        } else {
+            let Some(winner) = ctx.preferred(movers.iter().copied()) else {
+                continue;
+            };
+            let losers: Vec<u32> = movers
+                .iter()
+                .filter(|p| values(&p.canon, key) != values(&winner.canon, key))
+                .map(|p| p.panel)
+                .collect();
+            if !losers.is_empty() {
+                conflicts.push(Conflict {
+                    losers,
+                    by_primary: Some(winner.panel) == ctx.primary,
+                });
+            }
+            winner.config.vals.get(key).cloned()
+        };
+        if let Some(entry) = entry {
+            out.keys.push(key.clone());
+            out.vals.insert(key.clone(), entry);
+        }
+    }
+    (out, conflicts)
+}
+
+fn is_set_key(base: &Config, movers: &[&Part<'_>], key: &str) -> bool {
+    let set = |c: &Config| c.vals.get(key).is_some_and(|e| e.list && e.set);
+    set(base) || movers.iter().any(|p| set(p.config))
+}
+
+fn merge_set(base_values: &[String], movers: &[&Part<'_>], key: &str) -> Entry {
+    let base: BTreeSet<&String> = base_values.iter().collect();
+    let mut result = base.clone();
+    let mut removed: BTreeSet<&String> = BTreeSet::new();
+    for p in movers {
+        let theirs: BTreeSet<&String> = values(&p.canon, key).iter().collect();
+        result.extend(theirs.difference(&base));
+        removed.extend(base.difference(&theirs));
+    }
+    Entry {
+        list: true,
+        set: true,
+        v: Value::List(result.difference(&removed).map(|s| (*s).clone()).collect()),
+    }
+}
+
+/// "Konflikt bei Taskleiste: Panel 104 überschrieben (Hauptmonitor gewinnt)", one sentence
+/// per kind of winner.
+fn conflict_notice(widget_type: &str, conflicts: &[Conflict]) -> Option<String> {
+    let name = display_name(widget_type);
+    let sentence = |by_primary: bool, rule: &str| {
+        let panels: BTreeSet<u32> = conflicts
+            .iter()
+            .filter(|c| c.by_primary == by_primary)
+            .flat_map(|c| c.losers.iter().copied())
+            .collect();
+        (!panels.is_empty()).then(|| {
+            let list: Vec<String> = panels.iter().map(u32::to_string).collect();
+            format!(
+                "Konflikt bei {name}: Panel {} überschrieben ({rule})",
+                list.join(", ")
+            )
+        })
+    };
+    let parts: Vec<String> = [
+        sentence(true, "Hauptmonitor gewinnt"),
+        sentence(false, "niedrigster Bildschirm gewinnt"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 /// No usable snapshot: all agree means adopt, otherwise the preferred panel wins once.
