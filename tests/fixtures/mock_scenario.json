@@ -1,0 +1,29 @@
+{
+  "version": "6.8.4",
+  "panels": [
+    { "id": 10, "screen": 0, "widgets": [
+      { "id": 11, "type": "org.kde.plasma.icontasks", "config": {
+        "launchers": ["applications:firefox.desktop", "preferred://filemanager", "applications:org.kde.konsole.desktop", "[b-uuid,a-uuid]\nfile:///usr/share/applications/kate.desktop?iconData=AAAA", "applications:x.desktop?foo=1&iconData=BBBB&bar=2"],
+        "maxStripes": "1", "emptyScalar": "", "sortingStrategy": "1"
+      } },
+      { "id": 12, "type": "org.kde.plasma.systemtray", "config": {
+        "extraItems": ["org.kde.plasma.networkmanagement", "org.kde.plasma.battery", "org.kde.plasma.volume"],
+        "hiddenItems": ["org.kde.plasma.clipboard"], "shownItems": [], "knownItems": "org.kde.plasma.volume",
+        "scaleIconsToFit": "true"
+      } }
+    ] },
+    { "id": 20, "screen": 1, "widgets": [
+      { "id": 21, "type": "org.kde.plasma.icontasks", "config": {
+        "launchers": ["applications:firefox.desktop", "preferred://filemanager", "file:///usr/share/applications/org.kde.konsole.desktop", "[a-uuid,b-uuid]\napplications:kate.desktop", "applications:x.desktop?foo=1&bar=2"],
+        "maxStripes": "1", "sortingStrategy": "1"
+      } },
+      { "id": 22, "type": "org.kde.plasma.systemtray", "config": {
+        "extraItems": "org.kde.plasma.volume", "hiddenItems": ["org.kde.plasma.clipboard"], "knownItems": ["org.kde.plasma.volume"]
+      } }
+    ] },
+    { "id": 30, "screen": 2, "widgets": [
+      { "id": 31, "type": "org.kde.plasma.icontasks", "config": { "launchers": ["applications:firefox.desktop"], "maxStripes": "2" } }
+    ] },
+    { "id": 40, "screen": -1, "widgets": [] }
+  ]
+}
