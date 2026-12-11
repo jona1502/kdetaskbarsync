@@ -1,0 +1,152 @@
+# kdetaskbarsync – Plan
+
+Kleine Tray-App für KDE Plasma 6, die **angepinnte Programme der Taskleiste** und den **System-Tray** vom Hauptmonitor auf alle anderen Panels klont. Geschrieben in Rust, UI mit Slint.
+
+## Ziel
+
+- Das Panel auf dem **Hauptmonitor (Screen 0) ist Master**.
+- Alle anderen Panels übernehmen die Einstellungen des Masters: **Taskleiste** (Launcher, Gruppierung, Sortierung …) und **System-Tray** (aktivierte Einträge, sichtbare/ausgeblendete Icons).
+- Sync nur in eine Richtung. Änderungen auf Nebenmonitoren werden überschrieben.
+- Wechselt der Hauptmonitor, wechselt der Master automatisch mit.
+- So leichtgewichtig wie möglich. Läuft per Autostart im Hintergrund.
+
+## Funktionen
+
+**Tray-Icon** (StatusNotifierItem)
+- Linksklick: Fenster öffnen
+- Rechtsklick-Menü: Öffnen · Jetzt syncen · Auto-Sync an/aus · Beenden
+- Icon aus dem Systemthema; ausgegraut, wenn Auto-Sync aus ist; Fehler im Tooltip
+
+**Fenster** (Slint)
+
+```
+┌─ KDE Taskbar Sync ───────────────────────┐
+│  Master: Screen 0 (DP-1)                 │
+│                                          │
+│  Panel   Screen  Taskleiste  Tray        │
+│  179     0       Master      Master      │
+│  104     1       ✓ synchron  ⚠ weicht ab │
+│  79      2       –           ⚠ weicht ab │
+│                                          │
+│  Zuletzt gesynct: 19:33:12               │
+│                                          │
+│  [ Jetzt syncen ]                        │
+│                                          │
+│  [x] Automatisch syncen                  │
+│  [x] Mit Plasma starten                  │
+└──────────────────────────────────────────┘
+```
+
+- **Jetzt syncen:** synchronisiert sofort, auch wenn Auto-Sync aus ist.
+- **Automatisch syncen:** An = Änderungen werden erkannt und sofort synchronisiert. Aus = die App zeigt nur den Status an.
+- **Mit Plasma starten:** legt `~/.config/autostart/kdetaskbarsync.desktop` an oder entfernt sie.
+- Fenster schließen = nur verstecken, die App bleibt im Tray. Beendet wird sie nur über „Beenden“.
+- Der Zustand von Auto-Sync wird in `~/.config/kdetaskbarsync/state` gespeichert.
+
+## Technischer Ansatz
+
+### Warum nicht die Config-Datei bearbeiten?
+
+Die Panel-Konfiguration liegt in `~/.config/plasma-org.kde.plasma.desktop-appletsrc`. plasmashell hält sie aber im Speicher und überschreibt die Datei, wenn jemand sie von außen ändert. Deshalb geht jede Änderung über die **Plasma-Scripting-API**:
+
+```
+D-Bus: org.kde.plasmashell  /PlasmaShell  org.kde.PlasmaShell.evaluateScript(js)
+```
+
+Ein JS-Skript läuft dabei in plasmashell:
+- Es geht alle Panels durch (`panels()`).
+- Es liest die Config der Widgets (`readConfig`) und schreibt sie (`writeConfig`).
+- Ergebnisse gibt es über `print()` zurück.
+- Änderungen wirken sofort, ohne Plasma neu zu starten.
+
+### Sync-Regel
+
+> Für jeden Widget-Typ in der Sync-Liste: Kopiere alle Config-Keys der Gruppe `General` vom Widget im Master-Panel in jedes andere Panel, das **dasselbe Widget hat**.
+
+Sync-Liste:
+- `org.kde.plasma.icontasks`
+- `org.kde.plasma.taskmanager`
+- `org.kde.plasma.systemtray`: u. a. `extraItems`, `hiddenItems`, `shownItems`, `knownItems`
+
+Was nicht gemacht wird:
+- Fehlende Widgets werden nicht hinzugefügt.
+- Panel-Layout, Höhe usw. werden nicht angefasst.
+- Die eigenen Einstellungen der Tray-Unter-Widgets (Batterie, Zwischenablage …) werden vorerst nicht geklont.
+
+### Ablauf
+
+1. **Auslöser:**
+   - beim Start
+   - wenn sich die appletsrc ändert (inotify, Debounce ~1 s), sofern Auto-Sync an ist
+   - der Button „Jetzt syncen“
+2. JS im Modus `status` liefert JSON mit Panels, Screens, Widgets und ob sie abweichen. Das Ergebnis fließt ins UI.
+3. JS im Modus `sync` schreibt **nur abweichende** Werte. Dadurch löst unser eigenes Schreiben keine Endlosschleife aus.
+4. Ist plasmashell nicht erreichbar (z. B. früh beim Autostart), versucht die App es nach einer Wartezeit erneut. Den Fehler zeigt sie im Tooltip und im Fenster.
+
+### Crates
+
+| Zweck | Crate |
+|---|---|
+| D-Bus | `zbus` |
+| Tray-Icon | `ksni` |
+| Fenster | `slint` (Standard-Backend; Qt-Backend mit Breeze-Look optional) |
+| Datei-Überwachung | `inotify` |
+| JSON vom Skript | `serde`, `serde_json` |
+
+`ksni` läuft in einem eigenen Thread. Ereignisse kommen per `slint::invoke_from_event_loop` in die UI. Die Slint-Event-Loop läuft auch bei verstecktem Fenster weiter (`run_event_loop_until_quit`).
+
+### Projektstruktur
+
+```
+src/
+  main.rs       Start, Threads verbinden
+  plasma.rs     D-Bus → evaluateScript, JSON parsen
+  sync.js       Status-/Klon-Skript (per include_str! eingebettet)
+  watcher.rs    inotify + Debounce
+  tray.rs       ksni-Icon und Menü
+  autostart.rs  .desktop-Eintrag anlegen/entfernen
+  state.rs      Auto-Sync-Zustand speichern
+ui/
+  main.slint    Fenster
+```
+
+## Phasen
+
+### Phase 0 – Machbarkeit (kein Rust)
+`sync.js` schreiben und mit `busctl` von Hand an plasmashell testen:
+- [ ] Panels, Screens und die Config von Taskleiste und Tray auslesen
+- [ ] Prüfen, ob Screen 0 zuverlässig der Hauptmonitor ist
+- [ ] Tray und Taskleiste von Screen 0 auf die anderen Panels schreiben. Wird es live sichtbar?
+- [ ] Messen, wie schnell plasmashell die appletsrc nach einer Änderung speichert. Taugt inotify als Auslöser, oder müssen wir regelmäßig abfragen?
+
+### Phase 1 – Rust-Kern
+- [ ] `plasma.rs`: Skript über zbus ausführen, `status` und `sync`
+- [ ] `watcher.rs`: inotify + Debounce
+- [ ] Einfacher Start auf der Kommandozeile mit Logging
+
+### Phase 2 – Tray & Fenster
+- [ ] `ksni`-Icon mit Menü
+- [ ] Slint-Fenster mit Statustabelle, „Jetzt syncen“ und Schalter für Auto-Sync
+- [ ] Zustand von Auto-Sync speichern
+
+### Phase 3 – Autostart & Verteilung
+- [ ] Schalter „Mit Plasma starten“
+- [ ] Installation nach `~/.local/bin`
+- [ ] Optional: PKGBUILD fürs AUR
+
+## Offene Punkte / Risiken
+
+- **Speicherverzögerung:** Speichert plasmashell die appletsrc zu träge, muss die App stattdessen regelmäßig abfragen (Fallback: Abfrage per Skript alle paar Sekunden).
+- **Activities:** Launcher können an bestimmte Activities gebunden sein. Die Strings werden unverändert übernommen. Ist das so richtig?
+- **Ausschluss einzelner Keys:** Will man z. B. „nur Fenster dieses Bildschirms“ pro Monitor unterschiedlich haben? Vorerst nicht vorgesehen, später eventuell als Konfiguration.
+- **Look:** Standard-Slint-Style oder Qt-Backend mit Breeze-Style?
+
+## Ist-Stand (Referenz-Setup)
+
+| Panel | Screen | Taskleiste | Tray |
+|---|---|---|---|
+| 179 | 0 (Master) | ✅ | ✅ |
+| 104 | 1 | ✅ | ✅ |
+| 79 | 2 | – | ✅ |
+
+Die Trays weichen bereits voneinander ab (z. B. `obs`, `indicator-solaar` in `hiddenItems`).
