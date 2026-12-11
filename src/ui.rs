@@ -5,6 +5,10 @@
 //! state (e.g. the Plasma report) into a [`ViewState`] and listen for
 //! [`UiCommand`]s.
 
+use std::sync::mpsc::Sender;
+
+use slint::{ComponentHandle, ModelRc, VecModel, Weak};
+
 /// Slint-generated types live in their own module to avoid clashing with the
 /// view-model types below (e.g. `CellState`).
 mod generated {
@@ -59,6 +63,112 @@ pub enum UiCommand {
     Quit,
     /// Show (and raise) the main window.
     ShowWindow,
+}
+
+/// Owns the Slint window. Must live on the main thread; other threads talk to
+/// it through a [`UiHandle`].
+pub struct Ui {
+    window: generated::MainWindow,
+}
+
+impl Ui {
+    /// Creates the window (hidden). User actions are sent to `commands`,
+    /// converted via `T::from(UiCommand)`.
+    pub fn new<T>(commands: Sender<T>) -> Result<Self, slint::PlatformError>
+    where
+        T: From<UiCommand> + 'static,
+    {
+        let window = generated::MainWindow::new()?;
+
+        // Closing the window only hides it; the app lives on in the tray.
+        window
+            .window()
+            .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+
+        // A send only fails if the receiver is gone, i.e. the app is shutting down.
+        let tx = commands.clone();
+        window.on_sync_now(move || {
+            let _ = tx.send(UiCommand::SyncNow.into());
+        });
+        let tx = commands.clone();
+        window.on_auto_sync_toggled(move |on| {
+            let _ = tx.send(UiCommand::SetAutoSync(on).into());
+        });
+        window.on_autostart_toggled(move |on| {
+            let _ = commands.send(UiCommand::SetAutostart(on).into());
+        });
+
+        Ok(Self { window })
+    }
+
+    /// Returns a thread-safe handle to this window.
+    pub fn handle(&self) -> UiHandle {
+        UiHandle {
+            window: self.window.as_weak(),
+        }
+    }
+
+    /// Shows the window (on the main thread, before or while running).
+    pub fn show(&self) -> Result<(), slint::PlatformError> {
+        self.window.show()
+    }
+
+    /// Runs the event loop until [`UiHandle::quit`] is called. Keeps running
+    /// while the window is hidden.
+    pub fn run(&self) -> Result<(), slint::PlatformError> {
+        slint::run_event_loop_until_quit()
+    }
+}
+
+/// Cheap, cloneable, `Send` handle to the window for use from any thread.
+/// All methods queue work on the UI thread and fail only if the event loop
+/// has already terminated.
+#[derive(Clone)]
+pub struct UiHandle {
+    window: Weak<generated::MainWindow>,
+}
+
+impl UiHandle {
+    /// Replaces everything the window displays.
+    pub fn update(&self, state: ViewState) -> Result<(), slint::EventLoopError> {
+        self.run_on_window(move |window| {
+            let rows: Vec<generated::RowData> = state.rows.into_iter().map(Into::into).collect();
+            window.set_master_label(state.master_label.into());
+            window.set_rows(ModelRc::new(VecModel::from(rows)));
+            window.set_last_sync(state.last_sync.unwrap_or_default().into());
+            window.set_message(state.message.unwrap_or_default().into());
+            window.set_auto_sync(state.auto_sync);
+            window.set_autostart(state.autostart);
+        })
+    }
+
+    /// Shows the window if it is hidden.
+    pub fn show(&self) -> Result<(), slint::EventLoopError> {
+        self.run_on_window(|window| {
+            if let Err(err) = window.show() {
+                eprintln!("ui: cannot show window: {err}");
+            }
+        })
+    }
+
+    /// Stops the event loop, which makes [`Ui::run`] return.
+    pub fn quit(&self) -> Result<(), slint::EventLoopError> {
+        slint::invoke_from_event_loop(|| {
+            let _ = slint::quit_event_loop();
+        })
+    }
+
+    fn run_on_window(
+        &self,
+        f: impl FnOnce(&generated::MainWindow) + Send + 'static,
+    ) -> Result<(), slint::EventLoopError> {
+        let weak = self.window.clone();
+        slint::invoke_from_event_loop(move || {
+            if let Some(window) = weak.upgrade() {
+                f(&window);
+            }
+        })
+    }
 }
 
 impl From<CellState> for generated::CellState {
