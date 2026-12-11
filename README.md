@@ -41,11 +41,25 @@ cargo build --release
 install -Dm755 target/release/kdetaskbarsync ~/.local/bin/kdetaskbarsync
 ```
 
-Arch Linux (baut die aktuelle Git-Version):
+Arch Linux (stabiles Release-Paket): Das Paket `kdetaskbarsync-0.1.0-1-x86_64.pkg.tar.zst` vom GitHub-Release herunterladen und installieren:
 
 ```
-cd packaging/arch
+sudo pacman -U kdetaskbarsync-0.1.0-1-x86_64.pkg.tar.zst
+```
+
+Oder selbst bauen und installieren:
+
+```
+cd packaging/arch/kdetaskbarsync
 makepkg -si
+```
+
+Die aktuelle Git-Version baust du mit `packaging/arch/kdetaskbarsync-git` (gleicher Aufruf, Paket `kdetaskbarsync-git`; es ersetzt das stabile Paket).
+
+Deinstallieren:
+
+```
+sudo pacman -R kdetaskbarsync
 ```
 
 Autostart schaltest du im Fenster mit „Mit Plasma starten“ ein.
