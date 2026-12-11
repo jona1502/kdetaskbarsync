@@ -171,6 +171,95 @@ impl Report {
     }
 }
 
+/// Widget plugin ids that make up the "taskbar" column (either task manager flavour).
+const TASKBAR_TYPES: [&str; 2] = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager"];
+const TRAY_TYPE: &str = "org.kde.plasma.systemtray";
+
+/// One row of the UI table: a panel with the state of its taskbar and tray widgets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelRow<'a> {
+    pub panel: u32,
+    pub screen: i32,
+    pub is_master: bool,
+    /// Task manager result, `None` if the master has no such widget type.
+    pub taskbar: Option<&'a WidgetResult>,
+    /// System tray result, `None` if the master has no such widget type.
+    pub tray: Option<&'a WidgetResult>,
+}
+
+impl WidgetResult {
+    /// True if a sync run would write something for this widget.
+    pub fn needs_sync(&self) -> bool {
+        if self.status != Status::Differs {
+            return false;
+        }
+        let unresolved = self.unresolved_keys.as_deref().unwrap_or_default();
+        match &self.diff_keys {
+            Some(keys) => keys.iter().any(|k| !unresolved.contains(k)),
+            None => true,
+        }
+    }
+
+    fn is_taskbar(&self) -> bool {
+        TASKBAR_TYPES.contains(&self.widget_type.as_str())
+    }
+
+    fn is_tray(&self) -> bool {
+        self.widget_type == TRAY_TYPE
+    }
+}
+
+impl Report {
+    /// True if every compared widget matches the master (`missing` widgets are ignored,
+    /// they cannot be fixed by syncing) and the script reported no errors.
+    pub fn is_all_in_sync(&self) -> bool {
+        self.errors.is_empty()
+            && self
+                .results
+                .iter()
+                .all(|w| !matches!(w.status, Status::Differs | Status::Error))
+    }
+
+    /// True if a sync run would change at least one widget.
+    pub fn needs_sync(&self) -> bool {
+        self.results.iter().any(WidgetResult::needs_sync)
+    }
+
+    /// True if any written key was only reordered (needs the later two-step workaround).
+    pub fn has_reorder_only(&self) -> bool {
+        self.results
+            .iter()
+            .any(|w| w.reorder_only_keys.as_ref().is_some_and(|k| !k.is_empty()))
+    }
+
+    /// Results grouped per panel (in script order: master first, then by screen and id).
+    pub fn panel_rows(&self) -> Vec<PanelRow<'_>> {
+        let mut rows: Vec<PanelRow<'_>> = Vec::new();
+        for w in &self.results {
+            let idx = match rows.iter().position(|r| r.panel == w.panel) {
+                Some(i) => i,
+                None => {
+                    rows.push(PanelRow {
+                        panel: w.panel,
+                        screen: w.screen,
+                        is_master: w.panel == self.master.panel,
+                        taskbar: None,
+                        tray: None,
+                    });
+                    rows.len() - 1
+                }
+            };
+            let row = &mut rows[idx];
+            if w.is_taskbar() {
+                row.taskbar = Some(w);
+            } else if w.is_tray() {
+                row.tray = Some(w);
+            }
+        }
+        rows
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
