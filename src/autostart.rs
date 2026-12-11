@@ -24,9 +24,14 @@ impl Autostart {
         let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
             Some(dir) => PathBuf::from(dir),
             None => {
-                let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, "neither XDG_CONFIG_HOME nor HOME is set")
-                })?;
+                let home = std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "neither XDG_CONFIG_HOME nor HOME is set",
+                        )
+                    })?;
                 PathBuf::from(home).join(".config")
             }
         };
@@ -124,4 +129,47 @@ fn desktop_entry(exe: &Path) -> String {
          X-GNOME-Autostart-enabled=true\n\
          X-KDE-autostart-phase=2\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_autostart(tag: &str) -> (Autostart, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("kdetaskbarsync-test-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        (Autostart::at(root.join("autostart").join(FILE_NAME)), root)
+    }
+
+    #[test]
+    fn enable_then_disable() {
+        let (a, root) = temp_autostart("toggle");
+        assert!(!a.is_enabled());
+        a.enable_with_exe(Path::new("/usr/bin/kdetaskbarsync"))
+            .unwrap();
+        assert!(a.is_enabled());
+        let content = fs::read_to_string(a.path()).unwrap();
+        assert!(content.contains("\nExec=/usr/bin/kdetaskbarsync\n"));
+        assert!(content.contains("X-KDE-autostart-phase=2"));
+        a.disable().unwrap();
+        assert!(!a.is_enabled());
+        a.disable().unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn exec_with_spaces_is_quoted() {
+        assert_eq!(exec_quote("/opt/my app/bin"), "\"/opt/my app/bin\"");
+        assert_eq!(exec_quote("/usr/bin/x"), "/usr/bin/x");
+    }
+
+    #[test]
+    fn enable_overwrites_existing() {
+        let (a, root) = temp_autostart("overwrite");
+        a.enable_with_exe(Path::new("/a")).unwrap();
+        a.enable_with_exe(Path::new("/b")).unwrap();
+        assert!(fs::read_to_string(a.path()).unwrap().contains("Exec=/b\n"));
+        let _ = fs::remove_dir_all(root);
+    }
 }
