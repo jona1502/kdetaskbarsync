@@ -52,6 +52,12 @@ pub enum AppEvent {
     AutoSync(bool),
     /// The source mode (also sent once at start with the stored value).
     SourceMode(SourceMode),
+    /// Hint about changes that were overridden by a sync (e.g. a conflict); `None` clears it.
+    #[allow(dead_code)] // sent by the worker in the next commit
+    Notice(Option<String>),
+    /// (panel, screen) the last synced change came from; `None` if unknown.
+    #[allow(dead_code)] // sent by the worker in the next commit
+    LastSource(Option<(u32, i32)>),
 }
 
 /// Waiting times of the worker. Tests shrink them to milliseconds.

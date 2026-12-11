@@ -212,6 +212,12 @@ fn describe(event: &AppEvent) -> String {
         AppEvent::Error(text) => format!("error: {text}"),
         AppEvent::AutoSync(on) => format!("auto-sync: {}", if *on { "on" } else { "off" }),
         AppEvent::SourceMode(mode) => format!("source mode: {mode:?}"),
+        AppEvent::Notice(Some(text)) => format!("notice: {text}"),
+        AppEvent::Notice(None) => "notice cleared".to_string(),
+        AppEvent::LastSource(Some((panel, screen))) => {
+            format!("last source: panel {panel} (screen {screen})")
+        }
+        AppEvent::LastSource(None) => "last source unknown".to_string(),
     }
 }
 
