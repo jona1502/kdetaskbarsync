@@ -21,6 +21,10 @@ const KNOWN_DEFAULTS: [(&str, &str); 3] = [
     ("sortingStrategy", "1"),
 ];
 
+/// Internal flags that are neither compared nor written (same list as `IGNORED_KEYS` in `sync.js`):
+/// kickoff's one-time favorites migration marker. Matched by key name only, like [`KNOWN_DEFAULTS`].
+const IGNORED_KEYS: [&str; 1] = ["favoritesPortedToKAstats"];
+
 /// A config value: a scalar string or a list of strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -41,9 +45,12 @@ pub struct Entry {
 
 impl Entry {
     /// Canonical value: scalars become zero or one element, set-lists are sorted and launcher
-    /// URLs normalised; a known default (see [`KNOWN_DEFAULTS`]) becomes empty. An empty result
+    /// URLs normalised; a known default (see [`KNOWN_DEFAULTS`]) and an ignored key (see [`IGNORED_KEYS`]) become empty. An empty result
     /// means "empty, missing or default".
     fn canon_values(&self, key: &str) -> Vec<String> {
+        if IGNORED_KEYS.contains(&key) {
+            return Vec::new();
+        }
         let mut values = match &self.v {
             Value::List(items) => items.clone(),
             Value::Scalar(s) if s.is_empty() => Vec::new(),
@@ -247,6 +254,39 @@ mod tests {
         .canon();
         assert_eq!(c.0.len(), 4);
         assert_ne!(c, Config::default().canon());
+    }
+
+    #[test]
+    fn ignored_keys_do_not_count() {
+        let with = config(vec![
+            ("favoritesPortedToKAstats", scalar("true")),
+            ("icon", scalar("steam")),
+        ])
+        .canon();
+        let without = config(vec![("icon", scalar("steam"))]).canon();
+        assert_eq!(with, without);
+        assert_eq!(with.fp(), r#"{"icon":["steam"]}"#);
+        assert_eq!(
+            config(vec![("favoritesPortedToKAstats", scalar("true"))]).canon(),
+            Config::default().canon()
+        );
+    }
+
+    #[test]
+    fn system_favorites_keep_their_order() {
+        // the script marks the key as an ordered list (set: false), so the canon keeps the order
+        let a = config(vec![(
+            "systemFavorites",
+            list(false, &["suspend", "reboot"]),
+        )])
+        .canon();
+        let b = config(vec![(
+            "systemFavorites",
+            list(false, &["reboot", "suspend"]),
+        )])
+        .canon();
+        assert_ne!(a, b);
+        assert_eq!(a.0["systemFavorites"], ["suspend", "reboot"]);
     }
 
     #[test]
