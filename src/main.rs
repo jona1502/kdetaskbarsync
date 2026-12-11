@@ -34,8 +34,10 @@ const EXIT_IN_SYNC: u8 = 0;
 const EXIT_DIFFERS: u8 = 1;
 const EXIT_ERROR: u8 = 2;
 
-/// plasmashell writes the config in bursts; wait this long after the last change.
-const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
+/// plasmashell writes the config in bursts; wait this long after the last change. Short on
+/// purpose: the worker's fingerprint gate makes a spurious event cheap, and the delay counts
+/// towards the time until a change shows up on the other panels.
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(110);
 
 const HELP: &str = "\
 kdetaskbarsync - keeps the taskbar and system tray of all Plasma panels in sync with the panel on screen 0
