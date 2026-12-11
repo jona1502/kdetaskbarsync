@@ -297,8 +297,14 @@ impl Report {
 /// Widget plugin ids that make up the "taskbar" column (either task manager flavour).
 const TASKBAR_TYPES: [&str; 2] = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager"];
 const TRAY_TYPE: &str = "org.kde.plasma.systemtray";
+/// Widget plugin ids that make up the "launcher" column (the start menu button, any flavour).
+const LAUNCHER_TYPES: [&str; 3] = [
+    "org.kde.plasma.kickoff",
+    "org.kde.plasma.kicker",
+    "org.kde.plasma.kickerdash",
+];
 
-/// One row of the UI table: a panel with the state of its taskbar and tray widgets.
+/// One row of the UI table: a panel with the state of its taskbar, tray and launcher widgets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelRow<'a> {
     pub panel: u32,
@@ -308,6 +314,8 @@ pub struct PanelRow<'a> {
     pub taskbar: Option<&'a WidgetResult>,
     /// System tray result, `None` if the master has no such widget type.
     pub tray: Option<&'a WidgetResult>,
+    /// Application launcher result, `None` if the master has no such widget type.
+    pub launcher: Option<&'a WidgetResult>,
 }
 
 impl WidgetResult {
@@ -329,6 +337,10 @@ impl WidgetResult {
 
     fn is_tray(&self) -> bool {
         self.widget_type == TRAY_TYPE
+    }
+
+    fn is_launcher(&self) -> bool {
+        LAUNCHER_TYPES.contains(&self.widget_type.as_str())
     }
 }
 
@@ -377,6 +389,7 @@ impl Report {
                         is_master: self.master.as_ref().is_some_and(|m| m.panel == w.panel),
                         taskbar: None,
                         tray: None,
+                        launcher: None,
                     });
                     rows.len() - 1
                 }
@@ -386,6 +399,13 @@ impl Report {
                 row.taskbar = Some(w);
             } else if w.is_tray() {
                 row.tray = Some(w);
+            } else if w.is_launcher() {
+                // A panel may be listed as "missing" for a flavour that another panel uses
+                // while it carries a different one: a real widget wins over that entry.
+                let placeholder = w.status == Status::Missing;
+                if !placeholder || row.launcher.is_none() {
+                    row.launcher = Some(w);
+                }
             }
         }
         rows
