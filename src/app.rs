@@ -116,6 +116,22 @@ pub fn spawn(state: State, observer: impl Fn(AppEvent) + Send + 'static) -> io::
     Ok(AppHandle { tx, join })
 }
 
+/// One-shot sync for the command line: same two-step reorder workaround as the worker,
+/// but blocking. `on_pause` runs right before the pause so the caller can tell the user.
+/// Returns the status after syncing.
+pub fn sync_once<P: PlasmaApi>(
+    api: &P,
+    reorder_wait: Duration,
+    on_pause: impl FnOnce(),
+) -> Result<Report, PlasmaError> {
+    if api.prepare_reorder()?.has_reorder_only() {
+        on_pause();
+        thread::sleep(reorder_wait);
+    }
+    api.sync()?;
+    api.status()
+}
+
 /// Why an operation ended early.
 enum Stop {
     /// Shutdown requested (or all senders are gone): leave the worker loop.
@@ -839,5 +855,21 @@ mod tests {
         let secs: Vec<u64> = t.backoff.iter().map(Duration::as_secs).collect();
         assert_eq!(secs, [1, 2, 5, 10]);
         assert_eq!(t.reorder_wait, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn sync_once_prepares_then_syncs_then_reports() {
+        let sim = dirty_sim();
+        sim.0.borrow_mut().reorder = true;
+        let mut paused = false;
+        let report = sync_once(&sim, Duration::from_millis(1), || paused = true).expect("syncs");
+        assert!(paused);
+        assert!(report.is_all_in_sync());
+        assert_eq!(sim.0.borrow().log, ["prepare", "sync", "status"]);
+
+        let sim = dirty_sim();
+        let mut paused = false;
+        sync_once(&sim, Duration::from_secs(30), || paused = true).expect("syncs");
+        assert!(!paused, "no pause when nothing was reordered");
     }
 }
