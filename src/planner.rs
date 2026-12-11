@@ -239,6 +239,7 @@ pub fn display_name(widget_type: &str) -> &str {
     match widget_type {
         "org.kde.plasma.icontasks" | "org.kde.plasma.taskmanager" => "Taskleiste",
         "org.kde.plasma.systemtray" => "Systemtray",
+        "org.kde.plasma.kickoff" | "org.kde.plasma.kicker" | "org.kde.plasma.kickerdash" => "Starter",
         other => other,
     }
 }
