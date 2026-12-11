@@ -10,6 +10,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
+#[cfg(test)]
+use crate::plasma::{Mode, ScriptInput};
 use crate::plasma::{Plasma, PlasmaApi, PlasmaError, Report};
 use crate::state::State;
 use crate::watcher;
@@ -420,6 +422,8 @@ mod tests {
     #[derive(Default)]
     struct Sim {
         log: Vec<&'static str>,
+        /// Script mode and input of every call, in order.
+        inputs: Vec<(Mode, ScriptInput)>,
         dirty: bool,
         /// The difference is a pure reorder: `prepare_reorder` touches something.
         reorder: bool,
@@ -452,7 +456,18 @@ mod tests {
     }
 
     impl PlasmaApi for Fake {
-        fn status(&self) -> Result<Report, PlasmaError> {
+        fn run(&self, mode: Mode, input: &ScriptInput) -> Result<Report, PlasmaError> {
+            self.0.borrow_mut().inputs.push((mode, input.clone()));
+            match mode {
+                Mode::Status => self.status_impl(),
+                Mode::Sync => self.sync_impl(),
+                Mode::PrepareReorder => self.prepare_impl(),
+            }
+        }
+    }
+
+    impl Fake {
+        fn status_impl(&self) -> Result<Report, PlasmaError> {
             self.enter("status")?;
             let mut sim = self.0.borrow_mut();
             if Some(sim.count("status")) == sim.dirty_at_status_call {
@@ -465,7 +480,7 @@ mod tests {
             })
         }
 
-        fn sync(&self) -> Result<Report, PlasmaError> {
+        fn sync_impl(&self) -> Result<Report, PlasmaError> {
             self.enter("sync")?;
             let mut sim = self.0.borrow_mut();
             if !sim.stuck {
@@ -474,7 +489,7 @@ mod tests {
             Ok(parse(LIVE))
         }
 
-        fn prepare_reorder(&self) -> Result<Report, PlasmaError> {
+        fn prepare_impl(&self) -> Result<Report, PlasmaError> {
             self.enter("prepare")?;
             let sim = self.0.borrow();
             Ok(if sim.dirty && sim.reorder {

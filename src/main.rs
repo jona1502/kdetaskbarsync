@@ -91,6 +91,7 @@ fn cell(result: Option<&WidgetResult>) -> &'static str {
         Some(Status::Differs) => "⚠ weicht ab",
         Some(Status::Missing) => "– fehlt",
         Some(Status::Error) => "✗ Fehler",
+        Some(Status::NoBaseline) => "– ohne Vorgabe",
     }
 }
 

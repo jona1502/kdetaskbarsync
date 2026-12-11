@@ -18,7 +18,7 @@ const NOT_RUNNING: &str = "plasmashell is not running";
 /// Maps one widget result to a table cell. A panel without such a widget is `Missing`.
 pub fn cell_state(result: Option<&WidgetResult>) -> CellState {
     match result.map(|w| w.status) {
-        None | Some(Status::Missing) => CellState::Missing,
+        None | Some(Status::Missing | Status::NoBaseline) => CellState::Missing,
         Some(Status::Master) => CellState::Master,
         Some(Status::InSync) => CellState::InSync,
         Some(Status::Differs) => CellState::Differs,

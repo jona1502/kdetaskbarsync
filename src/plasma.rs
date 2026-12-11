@@ -1,12 +1,13 @@
 //! Plasma D-Bus access: runs scripts via `evaluateScript` and parses the JSON result.
 
+use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt;
 
 use serde::Deserialize;
 use zbus::blocking::Connection;
 
-use crate::config::{Canon, Config};
+use crate::config::{Canon, Config, Desired};
 
 const SERVICE: &str = "org.kde.plasmashell";
 const PATH: &str = "/PlasmaShell";
@@ -112,6 +113,8 @@ pub enum Status {
     Missing,
     /// Reading or writing this widget threw in the script.
     Error,
+    /// Script ran with a desired state that has no entry for this widget type.
+    NoBaseline,
 }
 
 impl Mode {
@@ -124,9 +127,45 @@ impl Mode {
     }
 }
 
-/// Builds the full script for `mode`: the `var MODE` line followed by `sync.js`.
-fn build_script(mode: Mode) -> String {
-    format!("var MODE = \"{}\";\n{SYNC_JS}", mode.as_str())
+/// Optional input lines of the script besides `MODE` (see the header of `sync.js`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptInput {
+    /// `var DESIRED`: the config every participant of a widget type must get. Without it the
+    /// script uses the legacy master (the primary panel) as baseline.
+    pub desired: Option<Desired>,
+    /// `var EXPECT`: widget id to fingerprint; a widget that no longer has this fp is not written
+    /// and comes back with `stale: true`.
+    pub expect: Option<BTreeMap<u32, String>>,
+    /// `var TARGETS`: panel ids the script may write to; `Some(vec![])` forbids all writes.
+    pub targets: Option<Vec<u32>>,
+}
+
+/// Serialises `value` as a JS literal that is safe to embed in a script: valid JSON, with the
+/// characters that JS treats differently from JSON escaped (U+2028/U+2029 are line terminators
+/// before ES2019) and `</` broken up defensively.
+fn js_literal<T: serde::Serialize>(value: &T) -> Result<String, serde_json::Error> {
+    let json = serde_json::to_string(value)?;
+    Ok(json
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+        .replace("</", "<\\/"))
+}
+
+/// Builds the full script: the `var MODE` line, the optional `DESIRED`/`EXPECT`/`TARGETS`
+/// lines (one line each), then `sync.js`.
+fn build_script(mode: Mode, input: &ScriptInput) -> Result<String, serde_json::Error> {
+    let mut script = format!("var MODE = \"{}\";\n", mode.as_str());
+    if let Some(desired) = &input.desired {
+        script.push_str(&format!("var DESIRED = {};\n", js_literal(desired)?));
+    }
+    if let Some(expect) = &input.expect {
+        script.push_str(&format!("var EXPECT = {};\n", js_literal(expect)?));
+    }
+    if let Some(targets) = &input.targets {
+        script.push_str(&format!("var TARGETS = {};\n", js_literal(targets)?));
+    }
+    script.push_str(SYNC_JS);
+    Ok(script)
 }
 
 /// The panel all other panels are synced from.
@@ -185,6 +224,12 @@ pub struct WidgetResult {
     /// Fingerprint of `canon`; what a later compare-and-swap write expects.
     #[serde(default)]
     pub fp: Option<String>,
+    /// The write was skipped because the widget no longer matched its `EXPECT` fingerprint.
+    #[serde(default)]
+    pub stale: bool,
+    /// The widget differs but its panel is not in `TARGETS`, so it was not written.
+    #[serde(default)]
+    pub not_targeted: bool,
 }
 
 /// A panel the script did not look at.
@@ -313,13 +358,39 @@ impl Report {
 /// What the app core needs from plasmashell. [`Plasma`] is the real implementation;
 /// tests substitute a fake with canned reports.
 pub trait PlasmaApi {
-    /// Read-only: compares all panels against the master.
-    fn status(&self) -> Result<Report, PlasmaError>;
-    /// Writes differing values from the master to the other panels.
-    fn sync(&self) -> Result<Report, PlasmaError>;
+    /// Runs the script in `mode` with the optional `input` lines.
+    fn run(&self, mode: Mode, input: &ScriptInput) -> Result<Report, PlasmaError>;
+
+    /// Read-only: compares all panels against the master (or `input.desired`).
+    fn status_with(&self, input: &ScriptInput) -> Result<Report, PlasmaError> {
+        self.run(Mode::Status, input)
+    }
+
+    /// Writes differing values to the participants.
+    fn sync_with(&self, input: &ScriptInput) -> Result<Report, PlasmaError> {
+        self.run(Mode::Sync, input)
+    }
+
     /// Reorder workaround step 1. Widgets it touched have `reorder_only_keys` set
     /// (see [`Report::has_reorder_only`]); the full list must be written (`sync`) later.
-    fn prepare_reorder(&self) -> Result<Report, PlasmaError>;
+    fn prepare_reorder_with(&self, input: &ScriptInput) -> Result<Report, PlasmaError> {
+        self.run(Mode::PrepareReorder, input)
+    }
+
+    /// [`status_with`](Self::status_with) without input: legacy master baseline.
+    fn status(&self) -> Result<Report, PlasmaError> {
+        self.status_with(&ScriptInput::default())
+    }
+
+    /// [`sync_with`](Self::sync_with) without input: legacy master baseline.
+    fn sync(&self) -> Result<Report, PlasmaError> {
+        self.sync_with(&ScriptInput::default())
+    }
+
+    /// [`prepare_reorder_with`](Self::prepare_reorder_with) without input.
+    fn prepare_reorder(&self) -> Result<Report, PlasmaError> {
+        self.prepare_reorder_with(&ScriptInput::default())
+    }
 }
 
 /// Client for plasmashell's scripting interface; holds one session-bus connection.
@@ -333,9 +404,11 @@ impl Plasma {
         let conn = Connection::session().map_err(PlasmaError::Connection)?;
         Ok(Self { conn })
     }
+}
 
-    fn run(&self, mode: Mode) -> Result<Report, PlasmaError> {
-        let script = build_script(mode);
+impl PlasmaApi for Plasma {
+    fn run(&self, mode: Mode, input: &ScriptInput) -> Result<Report, PlasmaError> {
+        let script = build_script(mode, input)?;
         let reply = self
             .conn
             .call_method(
@@ -357,20 +430,6 @@ impl Plasma {
             return Err(PlasmaError::Script("no panel on screen 0 (primary)".into()));
         }
         Ok(report)
-    }
-}
-
-impl PlasmaApi for Plasma {
-    fn status(&self) -> Result<Report, PlasmaError> {
-        self.run(Mode::Status)
-    }
-
-    fn sync(&self) -> Result<Report, PlasmaError> {
-        self.run(Mode::Sync)
-    }
-
-    fn prepare_reorder(&self) -> Result<Report, PlasmaError> {
-        self.run(Mode::PrepareReorder)
     }
 }
 
@@ -574,16 +633,85 @@ mod tests {
         assert!(rows[3].tray.is_none());
     }
 
+    fn build(mode: Mode, input: &ScriptInput) -> String {
+        build_script(mode, input).expect("serialises")
+    }
+
     #[test]
     fn script_starts_with_mode_line() {
-        let status = build_script(Mode::Status);
+        let none = ScriptInput::default();
+        let status = build(Mode::Status, &none);
         assert!(status.starts_with("var MODE = \"status\";\n"));
         assert!(status.ends_with(SYNC_JS));
-        let sync = build_script(Mode::Sync);
+        let sync = build(Mode::Sync, &none);
         assert!(sync.starts_with("var MODE = \"sync\";\n"));
         assert!(sync[sync.find('\n').unwrap_or(0) + 1..] == *SYNC_JS);
-        let prep = build_script(Mode::PrepareReorder);
+        let prep = build(Mode::PrepareReorder, &none);
         assert!(prep.starts_with("var MODE = \"prepare_reorder\";\n"));
+    }
+
+    fn one_desired(value: &str) -> Desired {
+        use crate::config::{Entry, Value};
+        let mut cfg = Config::default();
+        cfg.keys.push("k".into());
+        cfg.vals.insert(
+            "k".into(),
+            Entry {
+                list: false,
+                set: false,
+                v: Value::Scalar(value.into()),
+            },
+        );
+        Desired::from([("org.kde.plasma.icontasks".to_string(), cfg)])
+    }
+
+    #[test]
+    fn input_lines_follow_mode_in_fixed_order() {
+        let input = ScriptInput {
+            desired: Some(one_desired("v")),
+            expect: Some(BTreeMap::from([(7, "{}".to_string())])),
+            targets: Some(vec![104, 79]),
+        };
+        let script = build(Mode::Sync, &input);
+        let lines: Vec<&str> = script.lines().take(4).collect();
+        assert_eq!(lines[0], "var MODE = \"sync\";");
+        assert_eq!(
+            lines[1],
+            r#"var DESIRED = {"org.kde.plasma.icontasks":{"keys":["k"],"vals":{"k":{"list":false,"set":false,"v":"v"}}}};"#
+        );
+        assert_eq!(lines[2], r#"var EXPECT = {"7":"{}"};"#);
+        assert_eq!(lines[3], "var TARGETS = [104,79];");
+        assert!(script.ends_with(SYNC_JS));
+
+        let only_targets = ScriptInput {
+            targets: Some(Vec::new()),
+            ..ScriptInput::default()
+        };
+        let script = build(Mode::Status, &only_targets);
+        assert!(script.starts_with("var MODE = \"status\";\nvar TARGETS = [];\n"));
+        let prelude = &script[..script.len() - SYNC_JS.len()];
+        assert!(!prelude.contains("DESIRED") && !prelude.contains("EXPECT"));
+    }
+
+    #[test]
+    fn literals_escape_js_line_terminators_and_script_end() {
+        let tricky = "a\u{2028}b\u{2029}c</script>\"\\\n";
+        let literal = js_literal(&tricky).expect("serialises");
+        assert!(!literal.contains('\u{2028}') && !literal.contains('\u{2029}'));
+        assert!(!literal.contains("</"));
+        assert_eq!(literal, r#""a\u2028b\u2029c<\/script>\"\\\n""#);
+        // still valid JSON that reads back as the same string
+        let back: String = serde_json::from_str(&literal).expect("valid json");
+        assert_eq!(back, tricky);
+
+        let input = ScriptInput {
+            desired: Some(one_desired("x\u{2028}y")),
+            ..ScriptInput::default()
+        };
+        let script = build(Mode::Sync, &input);
+        let desired_line = script.lines().nth(1).unwrap_or_default();
+        assert!(desired_line.contains("x\\u2028y"));
+        assert!(!script.lines().take(2).any(|l| l.contains('\u{2028}')));
     }
 
     #[test]
