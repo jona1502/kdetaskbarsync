@@ -394,7 +394,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plasma::{Mode, Status};
+    use crate::plasma::{FpReport, Mode, Status};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -458,7 +458,13 @@ mod tests {
             match mode {
                 Mode::Status => self.status_impl(),
                 Mode::Sync => self.sync_impl(),
+                Mode::Fp => Err(PlasmaError::Script("fp mode is not simulated".into())),
             }
+        }
+
+        fn fingerprints(&self) -> Result<FpReport, PlasmaError> {
+            self.enter("fp")?;
+            Ok(FpReport::default())
         }
     }
 

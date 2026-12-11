@@ -93,6 +93,8 @@ pub enum Mode {
     Status,
     /// Write differing values to the other panels.
     Sync,
+    /// Read only and lean: just the fingerprint of every participant widget (for polling).
+    Fp,
 }
 
 /// Outcome for one widget type on one panel.
@@ -118,6 +120,7 @@ impl Mode {
         match self {
             Self::Status => "status",
             Self::Sync => "sync",
+            Self::Fp => "fp",
         }
     }
 }
@@ -225,6 +228,36 @@ pub struct WidgetResult {
     /// The widget differs but its panel is not in `TARGETS`, so it was not written.
     #[serde(default)]
     pub not_targeted: bool,
+}
+
+/// One entry of an [`FpReport`]: a participant widget and its fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FpEntry {
+    pub panel: u32,
+    pub screen: i32,
+    /// Plasma applet plugin id, e.g. `org.kde.plasma.icontasks`.
+    #[serde(rename = "type")]
+    pub widget_type: String,
+    pub widget: u32,
+    /// Same value as the `fp` of a status result of this widget.
+    pub fp: String,
+}
+
+/// Parsed output of `sync.js` in [`Mode::Fp`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct FpReport {
+    #[serde(default)]
+    pub results: Vec<FpEntry>,
+    /// Widgets the script could not read (they are missing from `results`).
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+impl FpReport {
+    /// Parses the JSON printed by `sync.js` (surrounding whitespace is fine).
+    pub fn parse(json: &str) -> Result<Self, PlasmaError> {
+        Ok(serde_json::from_str(json.trim())?)
+    }
 }
 
 /// A panel the script did not look at.
@@ -384,6 +417,11 @@ pub trait PlasmaApi {
     fn sync(&self) -> Result<Report, PlasmaError> {
         self.sync_with(&ScriptInput::default())
     }
+
+    /// Read-only and cheap: the fingerprint of every participant widget. Used to notice
+    /// changes without paying for a full status.
+    #[allow(dead_code)] // polled by the worker in a later commit
+    fn fingerprints(&self) -> Result<FpReport, PlasmaError>;
 }
 
 /// Client for plasmashell's scripting interface; holds one session-bus connection.
@@ -399,8 +437,9 @@ impl Plasma {
     }
 }
 
-impl PlasmaApi for Plasma {
-    fn run(&self, mode: Mode, input: &ScriptInput) -> Result<Report, PlasmaError> {
+impl Plasma {
+    /// Runs the script and returns what it printed.
+    fn evaluate(&self, mode: Mode, input: &ScriptInput) -> Result<String, PlasmaError> {
         let script = build_script(mode, input)?;
         let reply = self
             .conn
@@ -412,10 +451,13 @@ impl PlasmaApi for Plasma {
                 &(script.as_str(),),
             )
             .map_err(PlasmaError::from_call)?;
-        let output: String = reply
-            .body()
-            .deserialize()
-            .map_err(PlasmaError::Connection)?;
+        reply.body().deserialize().map_err(PlasmaError::Connection)
+    }
+}
+
+impl PlasmaApi for Plasma {
+    fn run(&self, mode: Mode, input: &ScriptInput) -> Result<Report, PlasmaError> {
+        let output = self.evaluate(mode, input)?;
         let report = Report::parse(&output)?;
         if report.master.is_none() {
             // Until the planner handles a missing primary itself, this stays the "not ready yet"
@@ -423,6 +465,10 @@ impl PlasmaApi for Plasma {
             return Err(PlasmaError::Script("no panel on screen 0 (primary)".into()));
         }
         Ok(report)
+    }
+
+    fn fingerprints(&self) -> Result<FpReport, PlasmaError> {
+        FpReport::parse(&self.evaluate(Mode::Fp, &ScriptInput::default())?)
     }
 }
 
@@ -493,6 +539,48 @@ mod tests {
         assert_eq!(fp(10, "icontasks"), fp(20, "icontasks"));
         assert_ne!(fp(10, "icontasks"), fp(30, "icontasks"));
         assert!(find(&r, 30, "systemtray").fp.is_none());
+    }
+
+    /// Output of `scripts/mock_eval.js` in fp mode on the same scenario as `SYNTHETIC_V2`.
+    const FP_SYNTHETIC: &str = include_str!("../tests/fixtures/fp_synthetic.json");
+
+    /// The fp mode must report exactly the fingerprints the status reports (and the Rust
+    /// canonicalisation computes), for every widget that has one.
+    #[test]
+    fn fp_mode_matches_the_status_fingerprints() {
+        let fps = FpReport::parse(FP_SYNTHETIC).expect("fp fixture parses");
+        let status = Report::parse(SYNTHETIC_V2).expect("parses");
+        assert!(fps.errors.is_empty());
+        let with_fp: Vec<&WidgetResult> =
+            status.results.iter().filter(|w| w.fp.is_some()).collect();
+        assert_eq!(fps.results.len(), with_fp.len());
+        assert_eq!(fps.results.len(), 5);
+        for w in with_fp {
+            let entry = fps
+                .results
+                .iter()
+                .find(|e| Some(e.widget) == w.widget)
+                .expect("entry for the widget");
+            assert_eq!(
+                (entry.panel, entry.screen, entry.widget_type.as_str()),
+                (w.panel, w.screen, w.widget_type.as_str())
+            );
+            assert_eq!(Some(&entry.fp), w.fp.as_ref(), "widget {:?}", w.widget);
+            let config = w.config.as_ref().expect("config");
+            assert_eq!(
+                entry.fp,
+                config.canon().fp(),
+                "Rust fp of widget {:?}",
+                w.widget
+            );
+        }
+    }
+
+    #[test]
+    fn fp_script_gets_its_mode_line() {
+        let script = build(Mode::Fp, &ScriptInput::default());
+        assert!(script.starts_with("var MODE = \"fp\";\n"));
+        assert!(script.ends_with(SYNC_JS));
     }
 
     #[test]
