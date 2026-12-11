@@ -3,6 +3,6 @@ Type=Application
 Name=KDE Taskbar Sync
 Comment=Hält Taskleiste und System-Tray auf allen Monitoren synchron
 Exec=kdetaskbarsync
-Icon=emblem-synchronizing
+Icon=kdetaskbarsync
 Terminal=false
 Categories=Utility;

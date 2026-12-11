@@ -35,5 +35,8 @@ package() {
   cd kdetaskbarsync
   install -Dm755 target/release/kdetaskbarsync "$pkgdir/usr/bin/kdetaskbarsync"
   install -Dm644 packaging/kdetaskbarsync.desktop "$pkgdir/usr/share/applications/kdetaskbarsync.desktop"
+  install -Dm644 assets/icons/kdetaskbarsync.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/kdetaskbarsync.svg"
+  install -Dm644 assets/icons/kdetaskbarsync-symbolic.svg "$pkgdir/usr/share/icons/hicolor/scalable/status/kdetaskbarsync-symbolic.svg"
+  install -Dm644 assets/icons/kdetaskbarsync-paused-symbolic.svg "$pkgdir/usr/share/icons/hicolor/scalable/status/kdetaskbarsync-paused-symbolic.svg"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
