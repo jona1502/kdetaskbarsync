@@ -305,6 +305,21 @@ impl WidgetResult {
 }
 
 impl Report {
+    /// The legacy master's config per widget type (first widget of each type): the desired
+    /// state that makes every panel equal to the master. Empty if the report carries no
+    /// configs, which makes the script compare and write nothing.
+    pub fn desired_from_master(&self) -> Desired {
+        let mut desired = Desired::new();
+        for w in self.results.iter().filter(|w| w.status == Status::Master) {
+            if let Some(config) = &w.config {
+                desired
+                    .entry(w.widget_type.clone())
+                    .or_insert_with(|| config.clone());
+            }
+        }
+        desired
+    }
+
     /// True if every compared widget matches the master (`missing` widgets are ignored,
     /// they cannot be fixed by syncing) and the script reported no errors.
     pub fn is_all_in_sync(&self) -> bool {
@@ -383,11 +398,13 @@ pub trait PlasmaApi {
     }
 
     /// [`sync_with`](Self::sync_with) without input: legacy master baseline.
+    #[allow(dead_code)] // convenience for callers that always sync against the legacy master
     fn sync(&self) -> Result<Report, PlasmaError> {
         self.sync_with(&ScriptInput::default())
     }
 
     /// [`prepare_reorder_with`](Self::prepare_reorder_with) without input.
+    #[allow(dead_code)] // convenience, see `sync`
     fn prepare_reorder(&self) -> Result<Report, PlasmaError> {
         self.prepare_reorder_with(&ScriptInput::default())
     }
@@ -509,6 +526,29 @@ mod tests {
         let r = Report::parse(json).expect("parses");
         assert!(r.master.is_none() && r.primary.is_none());
         assert!(r.panel_rows().is_empty());
+    }
+
+    #[test]
+    fn desired_is_built_from_the_master_widgets() {
+        let r = Report::parse(LIVE_V2).expect("parses");
+        let desired = r.desired_from_master();
+        let types: Vec<&str> = desired.keys().map(String::as_str).collect();
+        assert_eq!(
+            types,
+            ["org.kde.plasma.icontasks", "org.kde.plasma.systemtray"]
+        );
+        let master_icon = find(&r, 179, "icontasks");
+        assert_eq!(
+            desired.get("org.kde.plasma.icontasks"),
+            master_icon.config.as_ref()
+        );
+        // a report without configs (v1 output) yields an empty desired state
+        assert!(
+            Report::parse(LIVE)
+                .expect("parses")
+                .desired_from_master()
+                .is_empty()
+        );
     }
 
     #[test]

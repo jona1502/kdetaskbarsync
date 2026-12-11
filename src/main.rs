@@ -7,7 +7,8 @@
 
 mod app;
 mod autostart;
-#[allow(dead_code)] // wired up by the following commits
+#[cfg_attr(not(test), allow(dead_code))]
+// canon/fp are for the planner (next step) and the parity tests
 mod config;
 mod fsutil;
 mod icons;
