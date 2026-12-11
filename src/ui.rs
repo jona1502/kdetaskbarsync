@@ -7,6 +7,7 @@
 
 use std::sync::mpsc::Sender;
 
+use crate::state::SourceMode;
 use slint::{ComponentHandle, ModelRc, VecModel, Weak};
 
 /// Slint-generated types live in their own module to avoid clashing with the
@@ -51,6 +52,8 @@ pub struct ViewState {
     pub message: Option<String>,
     pub auto_sync: bool,
     pub autostart: bool,
+    /// True: a change on any monitor counts (source mode "any").
+    pub source_any: bool,
 }
 
 /// User actions, from the window as well as from the tray.
@@ -59,6 +62,7 @@ pub enum UiCommand {
     /// Sync immediately, even if auto-sync is off.
     SyncNow,
     SetAutoSync(bool),
+    SetSourceMode(SourceMode),
     SetAutostart(bool),
     Quit,
     /// Show (and raise) the main window.
@@ -98,6 +102,15 @@ impl Ui {
         let tx = commands.clone();
         window.on_auto_sync_toggled(move |on| {
             let _ = tx.send(UiCommand::SetAutoSync(on).into());
+        });
+        let tx = commands.clone();
+        window.on_source_any_toggled(move |any| {
+            let mode = if any {
+                SourceMode::Any
+            } else {
+                SourceMode::Primary
+            };
+            let _ = tx.send(UiCommand::SetSourceMode(mode).into());
         });
         window.on_autostart_toggled(move |on| {
             let _ = commands.send(UiCommand::SetAutostart(on).into());
@@ -144,6 +157,7 @@ impl UiHandle {
             window.set_message(state.message.unwrap_or_default().into());
             window.set_auto_sync(state.auto_sync);
             window.set_autostart(state.autostart);
+            window.set_source_any(state.source_any);
         })
     }
 

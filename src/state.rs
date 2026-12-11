@@ -4,15 +4,63 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Which monitor's taskbar counts as the source of a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SourceMode {
+    /// A change on any monitor is propagated to the others.
+    #[default]
+    Any,
+    /// Only the primary monitor is the master.
+    Primary,
+}
+
+impl SourceMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            SourceMode::Any => "any",
+            SourceMode::Primary => "primary",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "any" => Some(SourceMode::Any),
+            "primary" => Some(SourceMode::Primary),
+            _ => None,
+        }
+    }
+}
+
+/// Default poll interval in milliseconds.
+pub const DEFAULT_POLL_MS: u32 = 750;
+const MIN_POLL_MS: u32 = 200;
+const MAX_POLL_MS: u32 = 10_000;
+
+/// Clamps a poll interval to `0` (off) or `200..=10000` ms.
+pub fn clamp_poll_ms(ms: u32) -> u32 {
+    if ms == 0 {
+        0
+    } else {
+        ms.clamp(MIN_POLL_MS, MAX_POLL_MS)
+    }
+}
+
 /// State that survives restarts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct State {
     pub auto_sync: bool,
+    pub source_mode: SourceMode,
+    /// Poll interval in ms, 0 = off.
+    pub poll_ms: u32,
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { auto_sync: true }
+        State {
+            auto_sync: true,
+            source_mode: SourceMode::Any,
+            poll_ms: DEFAULT_POLL_MS,
+        }
     }
 }
 
@@ -56,7 +104,13 @@ impl State {
 
     /// Save to `path` atomically (temp file in the same dir, then rename).
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
-        crate::fsutil::write_atomic(path, format!("auto_sync={}\n", self.auto_sync).as_bytes())
+        let text = format!(
+            "auto_sync={}\nsource_mode={}\npoll_ms={}\n",
+            self.auto_sync,
+            self.source_mode.as_str(),
+            self.poll_ms
+        );
+        crate::fsutil::write_atomic(path, text.as_bytes())
     }
 
     fn parse(text: &str) -> State {
@@ -65,12 +119,24 @@ impl State {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            if key.trim() == "auto_sync" {
-                match value.trim() {
+            let value = value.trim();
+            match key.trim() {
+                "auto_sync" => match value {
                     "true" => state.auto_sync = true,
                     "false" => state.auto_sync = false,
                     _ => {}
+                },
+                "source_mode" => {
+                    if let Some(mode) = SourceMode::parse(value) {
+                        state.source_mode = mode;
+                    }
                 }
+                "poll_ms" => {
+                    if let Ok(ms) = value.parse::<u32>() {
+                        state.poll_ms = clamp_poll_ms(ms);
+                    }
+                }
+                _ => {}
             }
         }
         state
@@ -92,12 +158,60 @@ mod tests {
     fn roundtrip() {
         let dir = temp_dir("roundtrip");
         let path = dir.join("sub").join("state");
-        let off = State { auto_sync: false };
+        let off = State {
+            auto_sync: false,
+            ..State::default()
+        };
         off.save_to(&path).unwrap();
         assert_eq!(State::load_from(&path), off);
         State::default().save_to(&path).unwrap();
         assert_eq!(State::load_from(&path), State::default());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roundtrip_new_keys() {
+        let dir = temp_dir("newkeys");
+        let path = dir.join("state");
+        let st = State {
+            auto_sync: true,
+            source_mode: SourceMode::Primary,
+            poll_ms: 0,
+        };
+        st.save_to(&path).unwrap();
+        assert_eq!(State::load_from(&path), st);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_file_format_gets_defaults_for_new_keys() {
+        let dir = temp_dir("oldfmt");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state");
+        fs::write(&path, "auto_sync=false\n").unwrap();
+        let st = State::load_from(&path);
+        assert!(!st.auto_sync);
+        assert_eq!(st.source_mode, SourceMode::Any);
+        assert_eq!(st.poll_ms, DEFAULT_POLL_MS);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_mode_and_poll_parse_tolerantly() {
+        assert_eq!(
+            State::parse("source_mode= primary \n").source_mode,
+            SourceMode::Primary
+        );
+        assert_eq!(
+            State::parse("source_mode=bogus\n").source_mode,
+            SourceMode::Any
+        );
+        assert_eq!(State::parse("poll_ms=abc\n").poll_ms, DEFAULT_POLL_MS);
+        assert_eq!(State::parse("poll_ms=-5\n").poll_ms, DEFAULT_POLL_MS);
+        assert_eq!(State::parse("poll_ms=0\n").poll_ms, 0);
+        assert_eq!(State::parse("poll_ms=50\n").poll_ms, 200);
+        assert_eq!(State::parse("poll_ms=999999\n").poll_ms, 10_000);
+        assert_eq!(State::parse("poll_ms=1500\n").poll_ms, 1500);
     }
 
     #[test]
@@ -122,7 +236,12 @@ mod tests {
     fn save_leaves_no_temp_file() {
         let dir = temp_dir("atomic");
         let path = dir.join("state");
-        State { auto_sync: false }.save_to(&path).unwrap();
+        State {
+            auto_sync: false,
+            ..State::default()
+        }
+        .save_to(&path)
+        .unwrap();
         let names: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name())
