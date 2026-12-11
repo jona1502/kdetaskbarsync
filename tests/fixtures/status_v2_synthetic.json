@@ -1,6 +1,7 @@
 {
     "mode": "status",
     "plasma": "6.8.4",
+    "baseline": "master",
     "master": {
         "panel": 10,
         "screen": 0,
@@ -64,12 +65,9 @@
                 ],
                 "maxStripes": [
                     "1"
-                ],
-                "sortingStrategy": [
-                    "1"
                 ]
             },
-            "fp": "{\"launchers\":[\"applications:firefox.desktop\",\"preferred://filemanager\",\"applications:org.kde.konsole.desktop\",\"[a-uuid,b-uuid]\\napplications:kate.desktop\",\"applications:x.desktop?foo=1&bar=2\"],\"maxStripes\":[\"1\"],\"sortingStrategy\":[\"1\"]}"
+            "fp": "{\"launchers\":[\"applications:firefox.desktop\",\"preferred://filemanager\",\"applications:org.kde.konsole.desktop\",\"[a-uuid,b-uuid]\\napplications:kate.desktop\",\"applications:x.desktop?foo=1&bar=2\"],\"maxStripes\":[\"1\"]}"
         },
         {
             "panel": 10,
@@ -190,12 +188,9 @@
                 ],
                 "maxStripes": [
                     "1"
-                ],
-                "sortingStrategy": [
-                    "1"
                 ]
             },
-            "fp": "{\"launchers\":[\"applications:firefox.desktop\",\"preferred://filemanager\",\"applications:org.kde.konsole.desktop\",\"[a-uuid,b-uuid]\\napplications:kate.desktop\",\"applications:x.desktop?foo=1&bar=2\"],\"maxStripes\":[\"1\"],\"sortingStrategy\":[\"1\"]}"
+            "fp": "{\"launchers\":[\"applications:firefox.desktop\",\"preferred://filemanager\",\"applications:org.kde.konsole.desktop\",\"[a-uuid,b-uuid]\\napplications:kate.desktop\",\"applications:x.desktop?foo=1&bar=2\"],\"maxStripes\":[\"1\"]}"
         },
         {
             "panel": 20,
@@ -260,8 +255,7 @@
             "changedKeys": [],
             "diffKeys": [
                 "launchers",
-                "maxStripes",
-                "sortingStrategy"
+                "maxStripes"
             ],
             "config": {
                 "keys": [
