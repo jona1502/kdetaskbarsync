@@ -139,6 +139,55 @@
             "fp": "{\"extraItems\":[\"org.kde.plasma.battery\",\"org.kde.plasma.networkmanagement\",\"org.kde.plasma.volume\"],\"hiddenItems\":[\"org.kde.plasma.clipboard\"],\"knownItems\":[\"org.kde.plasma.volume\"],\"scaleIconsToFit\":[\"true\"]}"
         },
         {
+            "panel": 10,
+            "screen": 0,
+            "type": "org.kde.plasma.kickoff",
+            "widget": 13,
+            "status": "master",
+            "changedKeys": [],
+            "config": {
+                "keys": [
+                    "favoritesPortedToKAstats",
+                    "icon",
+                    "systemFavorites"
+                ],
+                "vals": {
+                    "favoritesPortedToKAstats": {
+                        "list": false,
+                        "set": false,
+                        "v": "true"
+                    },
+                    "icon": {
+                        "list": false,
+                        "set": false,
+                        "v": "steam_icon_730"
+                    },
+                    "systemFavorites": {
+                        "list": true,
+                        "set": false,
+                        "v": [
+                            "suspend",
+                            "hibernate",
+                            "reboot",
+                            "shutdown"
+                        ]
+                    }
+                }
+            },
+            "canon": {
+                "icon": [
+                    "steam_icon_730"
+                ],
+                "systemFavorites": [
+                    "suspend",
+                    "hibernate",
+                    "reboot",
+                    "shutdown"
+                ]
+            },
+            "fp": "{\"icon\":[\"steam_icon_730\"],\"systemFavorites\":[\"suspend\",\"hibernate\",\"reboot\",\"shutdown\"]}"
+        },
+        {
             "panel": 20,
             "screen": 1,
             "type": "org.kde.plasma.icontasks",
@@ -247,6 +296,32 @@
             "fp": "{\"extraItems\":[\"org.kde.plasma.volume\"],\"hiddenItems\":[\"org.kde.plasma.clipboard\"],\"knownItems\":[\"org.kde.plasma.volume\"]}"
         },
         {
+            "panel": 20,
+            "screen": 1,
+            "type": "org.kde.plasma.kickoff",
+            "widget": 23,
+            "status": "differs",
+            "changedKeys": [],
+            "diffKeys": [
+                "icon",
+                "systemFavorites"
+            ],
+            "config": {
+                "keys": [
+                    "favoritesPortedToKAstats"
+                ],
+                "vals": {
+                    "favoritesPortedToKAstats": {
+                        "list": false,
+                        "set": false,
+                        "v": "true"
+                    }
+                }
+            },
+            "canon": {},
+            "fp": "{}"
+        },
+        {
             "panel": 30,
             "screen": 2,
             "type": "org.kde.plasma.icontasks",
@@ -291,6 +366,14 @@
             "panel": 30,
             "screen": 2,
             "type": "org.kde.plasma.systemtray",
+            "widget": null,
+            "status": "missing",
+            "changedKeys": []
+        },
+        {
+            "panel": 30,
+            "screen": 2,
+            "type": "org.kde.plasma.kickoff",
             "widget": null,
             "status": "missing",
             "changedKeys": []

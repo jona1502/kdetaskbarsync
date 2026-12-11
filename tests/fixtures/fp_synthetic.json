@@ -17,6 +17,13 @@
             "fp": "{\"extraItems\":[\"org.kde.plasma.battery\",\"org.kde.plasma.networkmanagement\",\"org.kde.plasma.volume\"],\"hiddenItems\":[\"org.kde.plasma.clipboard\"],\"knownItems\":[\"org.kde.plasma.volume\"],\"scaleIconsToFit\":[\"true\"]}"
         },
         {
+            "panel": 10,
+            "screen": 0,
+            "type": "org.kde.plasma.kickoff",
+            "widget": 13,
+            "fp": "{\"icon\":[\"steam_icon_730\"],\"systemFavorites\":[\"suspend\",\"hibernate\",\"reboot\",\"shutdown\"]}"
+        },
+        {
             "panel": 20,
             "screen": 1,
             "type": "org.kde.plasma.icontasks",
@@ -29,6 +36,13 @@
             "type": "org.kde.plasma.systemtray",
             "widget": 22,
             "fp": "{\"extraItems\":[\"org.kde.plasma.volume\"],\"hiddenItems\":[\"org.kde.plasma.clipboard\"],\"knownItems\":[\"org.kde.plasma.volume\"]}"
+        },
+        {
+            "panel": 20,
+            "screen": 1,
+            "type": "org.kde.plasma.kickoff",
+            "widget": 23,
+            "fp": "{}"
         },
         {
             "panel": 30,

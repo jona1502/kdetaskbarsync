@@ -10,6 +10,9 @@
         "extraItems": ["org.kde.plasma.networkmanagement", "org.kde.plasma.battery", "org.kde.plasma.volume"],
         "hiddenItems": ["org.kde.plasma.clipboard"], "shownItems": [], "knownItems": "org.kde.plasma.volume",
         "scaleIconsToFit": "true"
+      } },
+      { "id": 13, "type": "org.kde.plasma.kickoff", "config": {
+        "favoritesPortedToKAstats": "true", "icon": "steam_icon_730", "systemFavorites": ["suspend", "hibernate", "reboot", "shutdown"]
       } }
     ] },
     { "id": 20, "screen": 1, "widgets": [
@@ -19,7 +22,8 @@
       } },
       { "id": 22, "type": "org.kde.plasma.systemtray", "config": {
         "extraItems": "org.kde.plasma.volume", "hiddenItems": ["org.kde.plasma.clipboard"], "knownItems": ["org.kde.plasma.volume"]
-      } }
+      } },
+      { "id": 23, "type": "org.kde.plasma.kickoff", "config": { "favoritesPortedToKAstats": "true" } }
     ] },
     { "id": 30, "screen": 2, "widgets": [
       { "id": 31, "type": "org.kde.plasma.icontasks", "config": { "launchers": ["applications:firefox.desktop"], "maxStripes": "2" } }

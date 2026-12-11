@@ -154,7 +154,7 @@ assert.strictEqual(p.result.mode, "fp");
 assert.deepStrictEqual(p.result.errors, []);
 const statusAll = run(scenario(), MODE("status") + "\n" + D).result.results.filter(x => x.widget !== null);
 assert.strictEqual(p.result.results.length, statusAll.length, "one entry per widget; screen -1 panels are not participants");
-assert.strictEqual(p.result.results.length, 5);
+assert.strictEqual(p.result.results.length, 7);
 for (const x of statusAll) {
     const f = p.result.results.find(y => y.widget === x.widget);
     assert.ok(f, "widget " + x.widget);
@@ -166,6 +166,50 @@ offscreen.panels[3].widgets.push({ id: 41, type: ICON, config: { launchers: ["ap
 assert.ok(!run(offscreen, MODE("fp")).result.results.some(y => y.panel === 40), "a panel on screen -1 is skipped");
 assert.strictEqual(find(p.result, 20, ICON).fp, find(primary, 10, ICON).fp, "equivalent spelling has the same fp");
 assert.deepStrictEqual(Object.keys(p.result.results[0]).sort(), ["fp", "panel", "screen", "type", "widget"], "lean entries");
+
+// launchers (kickoff): synced per type, [General] only; the migration flag is neither compared nor written
+const KICK = "org.kde.plasma.kickoff";
+r = run(scenario(), MODE("status") + "\n" + D).result;
+assert.strictEqual(find(r, 10, KICK).status, "in_sync");
+assert.strictEqual(find(r, 20, KICK).status, "differs", "icon and systemFavorites missing on panel 20");
+assert.deepStrictEqual(find(r, 20, KICK).diffKeys, ["icon", "systemFavorites"], "favoritesPortedToKAstats is not a difference");
+assert.strictEqual(find(r, 30, KICK).status, "missing");
+assert.ok(!("favoritesPortedToKAstats" in find(r, 10, KICK).canon), "the flag is not part of the canon");
+s = run(scenario(), MODE("sync") + "\n" + D);
+assert.deepStrictEqual(find(s.result, 20, KICK).changedKeys, ["icon", "systemFavorites"]);
+assert.deepStrictEqual(s.store[23].systemFavorites, ["suspend", "hibernate", "reboot", "shutdown"]);
+assert.strictEqual(s.store[23].icon, "steam_icon_730");
+assert.ok(!s.writes.some(x => x.key === "favoritesPortedToKAstats"), "the flag is never written");
+assert.strictEqual(find(s.result, 20, KICK).verifiedInSync, true);
+// the flag alone differing (or missing) is in sync; the fp ignores it
+const flag = scenario();
+delete flag.panels[1].widgets[2].config.favoritesPortedToKAstats;
+flag.panels[1].widgets[2].config.icon = "steam_icon_730";
+flag.panels[1].widgets[2].config.systemFavorites = "suspend,hibernate,reboot,shutdown";
+for (const pre of [MODE("status") + "\n" + D, MODE("status")]) {
+    r = run(flag, pre).result;
+    assert.strictEqual(find(r, 20, KICK).status, "in_sync", pre);
+    assert.strictEqual(find(r, 20, KICK).fp, find(r, 10, KICK).fp);
+}
+// systemFavorites is ordered: the same entries in another order differ and are written as a plain write (no live reorder, no flip)
+const order = scenario();
+order.panels[1].widgets[2].config = { icon: "steam_icon_730", systemFavorites: ["shutdown", "reboot", "hibernate", "suspend"] };
+s = run(order, MODE("sync") + "\n" + D);
+assert.deepStrictEqual(find(s.result, 20, KICK).changedKeys, ["systemFavorites"]);
+assert.deepStrictEqual(s.store[23].systemFavorites, ["suspend", "hibernate", "reboot", "shutdown"]);
+assert.deepStrictEqual(s.writes.filter(x => x.id === 23).length, 1, "one plain write, no remove/re-insert");
+// a secondary launcher icon change differs from the baseline in both directions (the other panel's icon is written back)
+const icon = scenario();
+icon.panels[1].widgets[2].config.icon = "start-here";
+s = run(icon, MODE("sync") + "\n" + D);
+assert.strictEqual(s.store[23].icon, "steam_icon_730");
+// the live reorder trick stays on the task managers: a launchers reorder on another type is a plain write
+const kl = scenario();
+kl.panels[0].widgets[2].config.launchers = ["a", "b"];
+kl.panels[1].widgets[2].config.launchers = ["b", "a"];
+s = run(kl, MODE("sync") + "\n" + D);
+assert.deepStrictEqual(s.writes.filter(x => x.id === 23 && x.key === "launchers").length, 1);
+assert.ok(!s.writes.some(x => x.id === 23 && x.key === "showOnlyMinimized"));
 
 // legacy callers: no DESIRED, no changes in behaviour
 r = run(scenario(), MODE("status")).result;
