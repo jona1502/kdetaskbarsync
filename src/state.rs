@@ -87,3 +87,58 @@ impl State {
         state
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("kdetaskbarsync-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn roundtrip() {
+        let dir = temp_dir("roundtrip");
+        let path = dir.join("sub").join("state");
+        let off = State { auto_sync: false };
+        off.save_to(&path).unwrap();
+        assert_eq!(State::load_from(&path), off);
+        State::default().save_to(&path).unwrap();
+        assert_eq!(State::load_from(&path), State::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_file_gives_default() {
+        let dir = temp_dir("missing");
+        assert_eq!(State::load_from(&dir.join("nope")), State::default());
+    }
+
+    #[test]
+    fn garbage_gives_default_and_unknown_keys_ignored() {
+        let dir = temp_dir("garbage");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state");
+        fs::write(&path, "\u{0}\u{1}xx=\nauto_sync=maybe\n===").unwrap();
+        assert_eq!(State::load_from(&path), State::default());
+        fs::write(&path, "future=1\n auto_sync = false \n").unwrap();
+        assert!(!State::load_from(&path).auto_sync);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_leaves_no_temp_file() {
+        let dir = temp_dir("atomic");
+        let path = dir.join("state");
+        State { auto_sync: false }.save_to(&path).unwrap();
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("state")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
