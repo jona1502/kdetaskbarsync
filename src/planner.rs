@@ -239,6 +239,9 @@ pub fn display_name(widget_type: &str) -> &str {
     match widget_type {
         "org.kde.plasma.icontasks" | "org.kde.plasma.taskmanager" => "Taskleiste",
         "org.kde.plasma.systemtray" => "Systemtray",
+        "org.kde.plasma.kickoff" | "org.kde.plasma.kicker" | "org.kde.plasma.kickerdash" => {
+            "Starter"
+        }
         other => other,
     }
 }
@@ -1353,5 +1356,77 @@ mod tests {
         assert_eq!(members, Some(vec![82, 107, 182]));
         // only the primary has a tray in the fixture
         assert_eq!(of(&plan, TRAY).action, Action::Nothing);
+    }
+
+    const KICK: &str = "org.kde.plasma.kickoff";
+
+    fn kickoff(icon: &str, flag: bool) -> Config {
+        let mut entries = vec![
+            ("icon", sc(icon)),
+            ("systemFavorites", ord(&["suspend", "reboot"])),
+        ];
+        if flag {
+            entries.push(("favoritesPortedToKAstats", sc("true")));
+        }
+        cfg(entries)
+    }
+
+    /// Kickoff widget ids are `panel + 3000`.
+    fn with_kickoff(mut r: Report, icons: &[(u32, i32, &str, bool)]) -> Report {
+        for (panel, screen, icon, flag) in icons {
+            let c = kickoff(icon, *flag);
+            r.results
+                .push(result(*panel, *screen, KICK, Some(panel + 3000), Some(&c)));
+        }
+        r
+    }
+
+    #[test]
+    fn a_launcher_icon_change_on_a_secondary_panel_becomes_the_source() {
+        let r = with_kickoff(
+            three(&BASE_L, &BASE_L, &BASE_L),
+            &[
+                (179, 0, "start", true),
+                (104, 1, "steam", false),
+                (79, 2, "start", true),
+            ],
+        );
+        let mut env = Env::new(r).agreed(&BASE_L, &BASE_T, &[179, 104, 79]);
+        env.snap.set_type(
+            KICK,
+            serde_json::to_value(kickoff("start", true)).expect("serialises"),
+            vec![3179, 3104, 3079],
+        );
+        let plan = env.run();
+        let tp = of(&plan, KICK);
+        assert_eq!(tp.reason, Reason::SingleSource);
+        assert_eq!(sync_of(tp).source, Source::Panel(104));
+        let sync = sync_of(tp);
+        assert_eq!(sync.targets, vec![3179, 3079]);
+        assert_eq!(sync.desired.canon(), kickoff("steam", false).canon());
+        assert_eq!(display_name(KICK), "Starter");
+        // the other types did not change
+        assert_eq!(of(&plan, TASKS).action, Action::Nothing);
+    }
+
+    #[test]
+    fn the_launcher_migration_flag_alone_is_no_change() {
+        let r = with_kickoff(
+            three(&BASE_L, &BASE_L, &BASE_L),
+            &[
+                (179, 0, "start", true),
+                (104, 1, "start", false),
+                (79, 2, "start", false),
+            ],
+        );
+        let mut env = Env::new(r).agreed(&BASE_L, &BASE_T, &[179, 104, 79]);
+        env.snap.set_type(
+            KICK,
+            serde_json::to_value(kickoff("start", true)).expect("serialises"),
+            vec![3179, 3104, 3079],
+        );
+        let tp = of(&env.run(), KICK).clone();
+        assert_eq!(tp.action, Action::Nothing);
+        assert_eq!(tp.reason, Reason::InSync);
     }
 }

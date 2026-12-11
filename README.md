@@ -7,6 +7,7 @@ Kleine Tray-App für KDE Plasma 6: Taskleiste (angepinnte Programme und Einstell
 ## Funktionen
 
 - Jeder Monitor als Quelle (abschaltbar, dann nur Hauptmonitor), Konflikthinweis im Fenster.
+- Der Anwendungsstarter (Startmenü-Button: Kickoff, Kicker, Kickerdash) wird mitsynchronisiert, z. B. sein eigenes Icon. Die Spalte „Starter“ zeigt den Status je Panel.
 - Echtzeit-Erkennung und Echtzeit-Umsortieren der Launcher, ohne plasmashell neu zu starten.
 - Schutz gegen Hin-und-Her-Sync: Wechselt die Quelle eines Widget-Typs ständig, pausiert dessen Auto-Sync bis „Jetzt syncen“.
 - Tray-Icon: Linksklick öffnet das Fenster. Menü: Öffnen, Jetzt syncen, Automatisch syncen, Jeder Monitor als Quelle, Beenden.

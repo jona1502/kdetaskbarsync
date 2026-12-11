@@ -108,6 +108,7 @@ fn render_table(report: &Report) -> String {
         "Screen".to_string(),
         "Taskleiste".to_string(),
         "Tray".to_string(),
+        "Starter".to_string(),
     ]];
     for row in &rows {
         table.push([
@@ -115,9 +116,10 @@ fn render_table(report: &Report) -> String {
             row.screen.to_string(),
             cell(row.taskbar).to_string(),
             cell(row.tray).to_string(),
+            cell(row.launcher).to_string(),
         ]);
     }
-    let mut widths = [0usize; 4];
+    let mut widths = [0usize; 5];
     for line in &table {
         for (w, text) in widths.iter_mut().zip(line) {
             *w = (*w).max(text.chars().count());
@@ -320,13 +322,28 @@ mod tests {
         let expected = "\
 Master: Panel 179 auf Screen 0 (Plasma 6.8.4)
 
-Panel  Screen  Taskleiste  Tray
-179    0       Master      Master
-104    1       ✓ synchron  – fehlt
-79     2       ✓ synchron  – fehlt
+Panel  Screen  Taskleiste  Tray     Starter
+179    0       Master      Master   –
+104    1       ✓ synchron  – fehlt  –
+79     2       ✓ synchron  – fehlt  –
 ";
         assert_eq!(table, expected);
         assert_eq!(exit_code_for(&report), EXIT_IN_SYNC);
+    }
+
+    #[test]
+    fn renders_the_launcher_column() {
+        let report = Report::parse(include_str!("../tests/fixtures/status_v2_synthetic.json"))
+            .expect("fixture parses");
+        let table = render_table(&report);
+        assert!(table.contains("Starter"));
+        // panel 10 is the legacy master and carries the kickoff launcher
+        let lines: Vec<&str> = table.lines().collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("10") && l.ends_with("Master"))
+        );
     }
 
     #[test]

@@ -19,14 +19,23 @@
     if (desired !== null && (typeof desired !== "object" || Array.isArray(desired))) throw new Error("DESIRED must be an object");
     if (expect !== null && (typeof expect !== "object" || Array.isArray(expect))) throw new Error("EXPECT must be an object");
     if (targets !== null && !Array.isArray(targets)) throw new Error("TARGETS must be an array");
-    var WATCHED = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager", "org.kde.plasma.systemtray"];
+    // Launcher (start menu button) flavours are separate types like icontasks/taskmanager: only same-type widgets are compared.
+    var LAUNCHER_TYPES = ["org.kde.plasma.kickoff", "org.kde.plasma.kicker", "org.kde.plasma.kickerdash"];
+    // Types whose "launchers" reorder can be applied live (see liveReorder); everything else is written plainly.
+    var TASK_TYPES = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager"];
+    var WATCHED = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager", "org.kde.plasma.systemtray"].concat(LAUNCHER_TYPES);
     // Keys that are StringList in the applets' main.xml (cannot be read from disk here: schemas are compiled in).
     // Tray lists are sets (order irrelevant), launchers/blacklists keep their order.
-    var ORDERED_LISTS = ["launchers", "groupingAppIdBlacklist", "groupingLauncherUrlBlacklist"];
+    // systemFavorites (launcher) is the order of the power buttons.
+    var ORDERED_LISTS = ["launchers", "groupingAppIdBlacklist", "groupingLauncherUrlBlacklist", "systemFavorites"];
     var SET_LISTS = ["extraItems", "hiddenItems", "shownItems", "knownItems", "disabledStatusNotifiers"];
     // Scalar keys that master lacks but target has cannot be deleted (no delete API) and writing "" to a
     // typed scalar is of unknown in-memory effect; they are reported, not written, unless this is true.
     var WRITE_EMPTY_FOR_MISSING_SCALARS = false;
+
+    // Internal flags that are neither compared nor written (kickoff's one-time favorites migration marker).
+    // Matched by key name only, like DEFAULTS: no other widget uses these keys.
+    var IGNORED_KEYS = ["favoritesPortedToKAstats"];
 
     // List keys whose elements are launcher URLs; they are normalised for comparison (never for writing).
     var LAUNCHER_LISTS = ["launchers", "groupingLauncherUrlBlacklist"];
@@ -88,7 +97,7 @@
     // A scalar and a one-element list are equal; set-lists are sorted; ordered lists keep their order.
     function canonValue(k, e) {
         var a;
-        if (isDefault(k, e)) return [];
+        if (inArr(IGNORED_KEYS, k) || isDefault(k, e)) return [];
         if (e.list) a = copyList(e.v);
         else a = (e.v === "" || e.v === null || e.v === undefined) ? [] : [String(e.v)];
         if (inArr(LAUNCHER_LISTS, k)) for (var i = 0; i < a.length; i++) a[i] = normLauncher(a[i]);
@@ -131,6 +140,7 @@
         var names = Object.keys(all).sort();
         for (i = 0; i < names.length; i++) {
             var k = names[i], me = m.vals[k], te = t.vals[k];
+            if (inArr(IGNORED_KEYS, k)) continue;
             if (me && isDefault(k, me)) me = undefined;   // a known default equals a missing key
             if (te && isDefault(k, te)) te = undefined;
             if (me) {
@@ -275,7 +285,7 @@
                 w.currentConfigGroup = ["General"];
                 for (di = 0; di < d.length; di++) {
                     if (d[di].action === "unresolved") { unresolved.push(d[di].key); continue; }
-                    if (d[di].reorderOnly && d[di].key === "launchers") {
+                    if (d[di].reorderOnly && d[di].key === "launchers" && inArr(TASK_TYPES, type)) {
                         liveReorder(w, d[di].value);
                         w.currentConfigGroup = ["General"];
                     } else {

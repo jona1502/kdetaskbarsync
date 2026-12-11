@@ -297,8 +297,14 @@ impl Report {
 /// Widget plugin ids that make up the "taskbar" column (either task manager flavour).
 const TASKBAR_TYPES: [&str; 2] = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager"];
 const TRAY_TYPE: &str = "org.kde.plasma.systemtray";
+/// Widget plugin ids that make up the "launcher" column (the start menu button, any flavour).
+const LAUNCHER_TYPES: [&str; 3] = [
+    "org.kde.plasma.kickoff",
+    "org.kde.plasma.kicker",
+    "org.kde.plasma.kickerdash",
+];
 
-/// One row of the UI table: a panel with the state of its taskbar and tray widgets.
+/// One row of the UI table: a panel with the state of its taskbar, tray and launcher widgets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelRow<'a> {
     pub panel: u32,
@@ -308,6 +314,8 @@ pub struct PanelRow<'a> {
     pub taskbar: Option<&'a WidgetResult>,
     /// System tray result, `None` if the master has no such widget type.
     pub tray: Option<&'a WidgetResult>,
+    /// Application launcher result, `None` if the master has no such widget type.
+    pub launcher: Option<&'a WidgetResult>,
 }
 
 impl WidgetResult {
@@ -329,6 +337,10 @@ impl WidgetResult {
 
     fn is_tray(&self) -> bool {
         self.widget_type == TRAY_TYPE
+    }
+
+    fn is_launcher(&self) -> bool {
+        LAUNCHER_TYPES.contains(&self.widget_type.as_str())
     }
 }
 
@@ -377,6 +389,7 @@ impl Report {
                         is_master: self.master.as_ref().is_some_and(|m| m.panel == w.panel),
                         taskbar: None,
                         tray: None,
+                        launcher: None,
                     });
                     rows.len() - 1
                 }
@@ -386,6 +399,13 @@ impl Report {
                 row.taskbar = Some(w);
             } else if w.is_tray() {
                 row.tray = Some(w);
+            } else if w.is_launcher() {
+                // A panel may be listed as "missing" for a flavour that another panel uses
+                // while it carries a different one: a real widget wins over that entry.
+                let placeholder = w.status == Status::Missing;
+                if !placeholder || row.launcher.is_none() {
+                    row.launcher = Some(w);
+                }
             }
         }
         rows
@@ -532,7 +552,7 @@ mod tests {
 
     #[test]
     fn canon_and_fp_match_the_script_on_synthetic_output() {
-        assert_eq!(assert_canon_parity(SYNTHETIC_V2), 5);
+        assert_eq!(assert_canon_parity(SYNTHETIC_V2), 7);
         let r = Report::parse(SYNTHETIC_V2).expect("parses");
         // Panel 20 spells its launchers differently (file://, prefix order, no iconData) but equals panel 10
         let fp = |panel: u32, ty: &str| find(&r, panel, ty).fp.clone();
@@ -540,6 +560,18 @@ mod tests {
         assert_eq!(fp(10, "icontasks"), fp(20, "icontasks"));
         assert_ne!(fp(10, "icontasks"), fp(30, "icontasks"));
         assert!(find(&r, 30, "systemtray").fp.is_none());
+        // Launchers: the migration flag is not part of the fingerprint, the list keeps its order
+        let kick = find(&r, 10, "kickoff");
+        let fp = kick.fp.as_deref().expect("fp");
+        assert!(!fp.contains("favoritesPortedToKAstats"));
+        assert!(fp.contains(r#""systemFavorites":["suspend","hibernate","reboot","shutdown"]"#));
+        assert_ne!(find(&r, 20, "kickoff").fp.as_deref(), Some(fp));
+        // the status table groups them into the launcher column
+        let rows = r.panel_rows();
+        assert_eq!(
+            rows[0].launcher.map(|w| w.widget_type.as_str()),
+            Some("org.kde.plasma.kickoff")
+        );
     }
 
     /// Output of `scripts/mock_eval.js` in fp mode on the same scenario as `SYNTHETIC_V2`.
@@ -555,7 +587,7 @@ mod tests {
         let with_fp: Vec<&WidgetResult> =
             status.results.iter().filter(|w| w.fp.is_some()).collect();
         assert_eq!(fps.results.len(), with_fp.len());
-        assert_eq!(fps.results.len(), 5);
+        assert_eq!(fps.results.len(), 7);
         for w in with_fp {
             let entry = fps
                 .results

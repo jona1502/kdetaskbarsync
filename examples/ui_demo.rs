@@ -28,12 +28,19 @@ use state::SourceMode;
 use tray::TrayHandle;
 use ui::{CellState, RowView, Ui, UiCommand, ViewState};
 
-fn row(panel: &str, screen: &str, taskbar: CellState, tray: CellState) -> RowView {
+fn row(
+    panel: &str,
+    screen: &str,
+    taskbar: CellState,
+    tray: CellState,
+    launcher: CellState,
+) -> RowView {
     RowView {
         panel: panel.into(),
         screen: screen.into(),
         taskbar,
         tray,
+        launcher,
     }
 }
 
@@ -41,10 +48,34 @@ fn demo_state(auto_sync: bool, autostart: bool, source_any: bool, syncs: u32) ->
     ViewState {
         master_label: "Master: Screen 0 (DP-1)".into(),
         rows: vec![
-            row("179", "0", CellState::Master, CellState::Master),
-            row("104", "1", CellState::InSync, CellState::Differs),
-            row("79", "2", CellState::Missing, CellState::Differs),
-            row("88", "3", CellState::Error, CellState::Error),
+            row(
+                "179",
+                "0",
+                CellState::Master,
+                CellState::Master,
+                CellState::Master,
+            ),
+            row(
+                "104",
+                "1",
+                CellState::InSync,
+                CellState::Differs,
+                CellState::InSync,
+            ),
+            row(
+                "79",
+                "2",
+                CellState::Missing,
+                CellState::Differs,
+                CellState::Differs,
+            ),
+            row(
+                "88",
+                "3",
+                CellState::Error,
+                CellState::Error,
+                CellState::Missing,
+            ),
         ],
         last_sync: (syncs > 0).then(|| format!("Demo-Sync Nr. {syncs}")),
         message: Some("Demo: Tray auf Screen 2 weicht ab".into()),
