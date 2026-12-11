@@ -454,4 +454,86 @@ mod tests {
         assert_eq!(rows[2].tray.map(|w| w.status), Some(Status::Missing));
         assert!(rows[3].tray.is_none());
     }
+
+    #[test]
+    fn script_starts_with_mode_line() {
+        let status = build_script(Mode::Status);
+        assert!(status.starts_with("var MODE = \"status\";\n"));
+        assert!(status.ends_with(SYNC_JS));
+        let sync = build_script(Mode::Sync);
+        assert!(sync.starts_with("var MODE = \"sync\";\n"));
+        assert!(sync[sync.find('\n').unwrap_or(0) + 1..] == *SYNC_JS);
+    }
+
+    #[test]
+    fn classifies_dbus_errors() {
+        use zbus::fdo::Error as Fdo;
+        let fdo = |e: Fdo| PlasmaError::from_call(zbus::Error::FDO(Box::new(e)));
+        assert!(matches!(
+            fdo(Fdo::ServiceUnknown("x".into())),
+            PlasmaError::NotRunning
+        ));
+        assert!(matches!(
+            fdo(Fdo::NameHasNoOwner("x".into())),
+            PlasmaError::NotRunning
+        ));
+        assert!(matches!(
+            fdo(Fdo::Failed("boom".into())),
+            PlasmaError::Script(m) if m == "boom"
+        ));
+        assert!(matches!(
+            fdo(Fdo::AccessDenied("no".into())),
+            PlasmaError::Connection(_)
+        ));
+        assert!(matches!(
+            PlasmaError::from_call(zbus::Error::InvalidReply),
+            PlasmaError::Connection(_)
+        ));
+    }
+
+    #[test]
+    fn error_display_and_retry() {
+        assert!(PlasmaError::NotRunning.is_retryable());
+        let script = PlasmaError::Script("ReferenceError: x".into());
+        assert!(!script.is_retryable());
+        assert!(script.to_string().contains("ReferenceError: x"));
+        let parse = Report::parse("{").expect_err("invalid json");
+        assert!(!parse.is_retryable());
+        assert!(StdError::source(&parse).is_some());
+    }
+
+    /// Needs a running plasmashell; read-only (status mode only).
+    /// Run with `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "needs a live plasmashell session"]
+    fn live_status() {
+        let report = Plasma::connect()
+            .expect("session bus")
+            .status()
+            .expect("status against plasmashell");
+        assert_eq!(report.mode, Mode::Status);
+        assert_eq!(report.master.screen, 0);
+        assert!(!report.panel_rows().is_empty());
+        eprintln!("{report:#?}");
+    }
+
+    /// Needs only a session bus: a call to a missing service must classify as `NotRunning`.
+    #[test]
+    #[ignore = "needs a session bus"]
+    fn live_missing_service_is_not_running() {
+        let conn = Connection::session().expect("session bus");
+        let err = conn
+            .call_method(
+                Some("org.kde.doesnotexist"),
+                PATH,
+                Some(INTERFACE),
+                "x",
+                &(),
+            )
+            .expect_err("no such service");
+        assert!(matches!(
+            PlasmaError::from_call(err),
+            PlasmaError::NotRunning
+        ));
+    }
 }
