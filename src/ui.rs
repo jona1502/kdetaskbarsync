@@ -1,0 +1,229 @@
+//! Main window: view model, commands and the Slint controller.
+//!
+//! The module is self-contained on purpose. It defines its own small
+//! view-model types so that the rest of the app only has to convert its
+//! state (e.g. the Plasma report) into a [`ViewState`] and listen for
+//! [`UiCommand`]s.
+
+use std::sync::mpsc::Sender;
+
+use slint::{ComponentHandle, ModelRc, VecModel, Weak};
+
+/// Slint-generated types live in their own module to avoid clashing with the
+/// view-model types below (e.g. `CellState`).
+mod generated {
+    slint::include_modules!();
+}
+
+/// State of one table cell (taskbar or tray of a panel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellState {
+    /// This panel is the master; it is the reference for all others.
+    Master,
+    /// Same content as the master.
+    InSync,
+    /// Differs from the master.
+    Differs,
+    /// The panel has no such applet.
+    Missing,
+    /// Reading the state failed.
+    Error,
+}
+
+/// One table row, i.e. one panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowView {
+    pub panel: String,
+    pub screen: String,
+    pub taskbar: CellState,
+    pub tray: CellState,
+}
+
+/// Everything the window displays. Sent as a whole on every update.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ViewState {
+    /// Line above the table, e.g. "Master: Screen 0 (DP-1)".
+    pub master_label: String,
+    pub rows: Vec<RowView>,
+    /// Preformatted time of the last sync, `None` if there was none yet.
+    pub last_sync: Option<String>,
+    /// Status or error line; hidden when `None`.
+    pub message: Option<String>,
+    pub auto_sync: bool,
+    pub autostart: bool,
+}
+
+/// User actions, from the window as well as from the tray.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiCommand {
+    /// Sync immediately, even if auto-sync is off.
+    SyncNow,
+    SetAutoSync(bool),
+    SetAutostart(bool),
+    Quit,
+    /// Show (and raise) the main window.
+    ShowWindow,
+}
+
+/// Owns the Slint window. Must live on the main thread; other threads talk to
+/// it through a [`UiHandle`].
+pub struct Ui {
+    window: generated::MainWindow,
+}
+
+impl Ui {
+    /// Creates the window (hidden). User actions are sent to `commands`,
+    /// converted via `T::from(UiCommand)`.
+    pub fn new<T>(commands: Sender<T>) -> Result<Self, slint::PlatformError>
+    where
+        T: From<UiCommand> + 'static,
+    {
+        let window = generated::MainWindow::new()?;
+
+        // Closing the window only hides it; the app lives on in the tray.
+        window
+            .window()
+            .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+
+        // A send only fails if the receiver is gone, i.e. the app is shutting down.
+        let tx = commands.clone();
+        window.on_sync_now(move || {
+            let _ = tx.send(UiCommand::SyncNow.into());
+        });
+        let tx = commands.clone();
+        window.on_auto_sync_toggled(move |on| {
+            let _ = tx.send(UiCommand::SetAutoSync(on).into());
+        });
+        window.on_autostart_toggled(move |on| {
+            let _ = commands.send(UiCommand::SetAutostart(on).into());
+        });
+
+        Ok(Self { window })
+    }
+
+    /// Returns a thread-safe handle to this window.
+    pub fn handle(&self) -> UiHandle {
+        UiHandle {
+            window: self.window.as_weak(),
+        }
+    }
+
+    /// Shows the window (on the main thread, before or while running).
+    pub fn show(&self) -> Result<(), slint::PlatformError> {
+        self.window.show()
+    }
+
+    /// Runs the event loop until [`UiHandle::quit`] is called. Keeps running
+    /// while the window is hidden.
+    pub fn run(&self) -> Result<(), slint::PlatformError> {
+        slint::run_event_loop_until_quit()
+    }
+}
+
+/// Cheap, cloneable, `Send` handle to the window for use from any thread.
+/// All methods queue work on the UI thread and fail only if the event loop
+/// has already terminated.
+#[derive(Clone)]
+pub struct UiHandle {
+    window: Weak<generated::MainWindow>,
+}
+
+impl UiHandle {
+    /// Replaces everything the window displays.
+    pub fn update(&self, state: ViewState) -> Result<(), slint::EventLoopError> {
+        self.run_on_window(move |window| {
+            let rows: Vec<generated::RowData> = state.rows.into_iter().map(Into::into).collect();
+            window.set_master_label(state.master_label.into());
+            window.set_rows(ModelRc::new(VecModel::from(rows)));
+            window.set_last_sync(state.last_sync.unwrap_or_default().into());
+            window.set_message(state.message.unwrap_or_default().into());
+            window.set_auto_sync(state.auto_sync);
+            window.set_autostart(state.autostart);
+        })
+    }
+
+    /// Shows the window if it is hidden.
+    pub fn show(&self) -> Result<(), slint::EventLoopError> {
+        self.run_on_window(|window| {
+            if let Err(err) = window.show() {
+                eprintln!("ui: cannot show window: {err}");
+            }
+        })
+    }
+
+    /// Stops the event loop, which makes [`Ui::run`] return.
+    pub fn quit(&self) -> Result<(), slint::EventLoopError> {
+        slint::invoke_from_event_loop(|| {
+            let _ = slint::quit_event_loop();
+        })
+    }
+
+    fn run_on_window(
+        &self,
+        f: impl FnOnce(&generated::MainWindow) + Send + 'static,
+    ) -> Result<(), slint::EventLoopError> {
+        let weak = self.window.clone();
+        slint::invoke_from_event_loop(move || {
+            if let Some(window) = weak.upgrade() {
+                f(&window);
+            }
+        })
+    }
+}
+
+impl From<CellState> for generated::CellState {
+    fn from(state: CellState) -> Self {
+        match state {
+            CellState::Master => Self::Master,
+            CellState::InSync => Self::InSync,
+            CellState::Differs => Self::Differs,
+            CellState::Missing => Self::Missing,
+            CellState::Error => Self::Error,
+        }
+    }
+}
+
+impl From<RowView> for generated::RowData {
+    fn from(row: RowView) -> Self {
+        Self {
+            panel: row.panel.into(),
+            screen: row.screen.into(),
+            taskbar: row.taskbar.into(),
+            tray: row.tray.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_converts_to_slint_row() {
+        let row = RowView {
+            panel: "104".into(),
+            screen: "1".into(),
+            taskbar: CellState::InSync,
+            tray: CellState::Differs,
+        };
+        let data = generated::RowData::from(row);
+        assert_eq!(data.panel.as_str(), "104");
+        assert_eq!(data.screen.as_str(), "1");
+        assert_eq!(data.taskbar, generated::CellState::InSync);
+        assert_eq!(data.tray, generated::CellState::Differs);
+    }
+
+    #[test]
+    fn every_cell_state_has_a_slint_counterpart() {
+        let all = [
+            (CellState::Master, generated::CellState::Master),
+            (CellState::InSync, generated::CellState::InSync),
+            (CellState::Differs, generated::CellState::Differs),
+            (CellState::Missing, generated::CellState::Missing),
+            (CellState::Error, generated::CellState::Error),
+        ];
+        for (ours, theirs) in all {
+            assert_eq!(generated::CellState::from(ours), theirs);
+        }
+    }
+}

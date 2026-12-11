@@ -1,0 +1,119 @@
+// Main window of kdetaskbarsync. Closing it only hides it (handled in Rust).
+import { Button, CheckBox, Palette } from "std-widgets.slint";
+
+export enum CellState { master, in-sync, differs, missing, error }
+
+export struct RowData {
+    panel: string,
+    screen: string,
+    taskbar: CellState,
+    tray: CellState,
+}
+
+// Table cell showing one CellState with a symbol and a color.
+component StateCell inherits Text {
+    in property <CellState> state;
+
+    text: state == CellState.master ? "Master"
+        : state == CellState.in-sync ? "✓ synchron"
+        : state == CellState.differs ? "⚠ weicht ab"
+        : state == CellState.missing ? "–"
+        : "✗ Fehler";
+    color: state == CellState.in-sync ? #2e9e5b
+        : state == CellState.differs ? #d9822b
+        : state == CellState.error ? #d64545
+        : state == CellState.missing ? Palette.foreground.transparentize(0.5)
+        : Palette.foreground;
+    font-weight: state == CellState.master ? 600 : 400;
+    vertical-alignment: center;
+}
+
+export component MainWindow inherits Window {
+    title: "KDE Taskbar Sync";
+    min-width: 420px;
+    preferred-width: 460px;
+    min-height: 340px;
+
+    in property <string> master-label;
+    in property <[RowData]> rows;
+    // Empty string means "never synced".
+    in property <string> last-sync;
+    // Empty string hides the status/error line.
+    in property <string> message;
+    in-out property <bool> auto-sync;
+    in-out property <bool> autostart;
+
+    callback sync-now();
+    callback auto-sync-toggled(bool);
+    callback autostart-toggled(bool);
+
+    // Column widths shared by header and rows.
+    property <length> col-panel: 70px;
+    property <length> col-screen: 70px;
+    property <length> col-taskbar: 130px;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: root.master-label;
+            font-size: 16px;
+            font-weight: 600;
+        }
+
+        VerticalLayout {
+            spacing: 4px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: "Panel"; width: root.col-panel; font-weight: 600; }
+                Text { text: "Screen"; width: root.col-screen; font-weight: 600; }
+                Text { text: "Taskleiste"; width: root.col-taskbar; font-weight: 600; }
+                Text { text: "Tray"; horizontal-stretch: 1; font-weight: 600; }
+            }
+            Rectangle { height: 1px; background: Palette.border; }
+            for row in root.rows: HorizontalLayout {
+                spacing: 8px;
+                Text { text: row.panel; width: root.col-panel; vertical-alignment: center; }
+                Text { text: row.screen; width: root.col-screen; vertical-alignment: center; }
+                StateCell { state: row.taskbar; width: root.col-taskbar; }
+                StateCell { state: row.tray; horizontal-stretch: 1; }
+            }
+            if root.rows.length == 0: Text {
+                text: "Keine Panels gefunden";
+                color: Palette.foreground.transparentize(0.5);
+            }
+        }
+
+        Text {
+            text: "Zuletzt gesynct: " + (root.last-sync == "" ? "–" : root.last-sync);
+        }
+
+        if root.message != "": Text {
+            text: root.message;
+            color: #d9822b;
+            wrap: word-wrap;
+        }
+
+        Button {
+            text: "Jetzt syncen";
+            primary: true;
+            clicked => { root.sync-now(); }
+        }
+
+        CheckBox {
+            text: "Automatisch syncen";
+            checked <=> root.auto-sync;
+            toggled => { root.auto-sync-toggled(self.checked); }
+        }
+        CheckBox {
+            text: "Mit Plasma starten";
+            checked <=> root.autostart;
+            toggled => { root.autostart-toggled(self.checked); }
+        }
+
+        // Absorbs spare vertical space so content stays at the top.
+        Rectangle { vertical-stretch: 1; }
+    }
+}
