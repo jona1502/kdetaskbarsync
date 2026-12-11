@@ -23,12 +23,20 @@ mod tray;
 mod ui;
 
 use std::process::ExitCode;
+use std::sync::mpsc;
+use std::time::Duration;
 
+use app::AppEvent;
 use plasma::{Plasma, PlasmaApi, Report, Status, WidgetResult};
+use state::State;
+use watcher::ConfigWatcher;
 
 const EXIT_IN_SYNC: u8 = 0;
 const EXIT_DIFFERS: u8 = 1;
 const EXIT_ERROR: u8 = 2;
+
+/// plasmashell writes the config in bursts; wait this long after the last change.
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
 
 const HELP: &str = "\
 kdetaskbarsync - keeps the taskbar and system tray of all Plasma panels in sync with the panel on screen 0
@@ -179,6 +187,68 @@ fn run_sync() -> u8 {
     }
 }
 
+/// One log line for an event of the app worker.
+fn describe(event: &AppEvent) -> String {
+    match event {
+        AppEvent::Status { report, last_sync } => {
+            let differing = report
+                .results
+                .iter()
+                .filter(|w| matches!(w.status, Status::Differs | Status::Error))
+                .count();
+            let state = if report.is_all_in_sync() {
+                "all in sync".to_string()
+            } else {
+                format!("{differing} widget(s) differ or failed")
+            };
+            match last_sync.and_then(|t| t.elapsed().ok()) {
+                Some(ago) => format!("status: {state} (last sync {} s ago)", ago.as_secs()),
+                None => format!("status: {state}"),
+            }
+        }
+        AppEvent::Error(text) => format!("error: {text}"),
+        AppEvent::AutoSync(on) => format!("auto-sync: {}", if *on { "on" } else { "off" }),
+    }
+}
+
+/// Headless mode: file watcher plus app worker, events are logged to stderr.
+///
+/// There is no signal handling yet (no crate for it), so the process runs until it is
+/// killed; the tray icon will provide "Quit". The worker only writes the state file
+/// atomically, so being killed at any point is safe.
+fn run_daemon() -> u8 {
+    let (event_tx, event_rx) = mpsc::channel();
+    let worker = match app::spawn(State::load(), move |event| {
+        // The receiver only goes away when main exits.
+        let _ = event_tx.send(event);
+    }) {
+        Ok(handle) => handle,
+        Err(e) => {
+            eprintln!("kdetaskbarsync: could not start the worker thread: {e}");
+            return EXIT_ERROR;
+        }
+    };
+    let watcher = watcher::default_config_path()
+        .and_then(ConfigWatcher::new)
+        .and_then(|w| w.spawn(WATCH_DEBOUNCE, worker.sender()));
+    let watcher = match watcher {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("kdetaskbarsync: could not watch the Plasma config: {e}");
+            worker.shutdown();
+            return EXIT_ERROR;
+        }
+    };
+    eprintln!("kdetaskbarsync {} started", env!("CARGO_PKG_VERSION"));
+    // Ends when the worker stops (and with it the observer holding the sender).
+    for event in event_rx {
+        eprintln!("kdetaskbarsync: {}", describe(&event));
+    }
+    watcher.stop();
+    worker.shutdown();
+    EXIT_IN_SYNC
+}
+
 fn main() -> ExitCode {
     let command = match parse_args(std::env::args().skip(1)) {
         Ok(c) => c,
@@ -198,10 +268,7 @@ fn main() -> ExitCode {
         }
         Command::Status => run_status(),
         Command::Sync => run_sync(),
-        Command::Daemon => {
-            eprintln!("kdetaskbarsync: not implemented yet");
-            EXIT_ERROR
-        }
+        Command::Daemon => run_daemon(),
     };
     ExitCode::from(code)
 }
@@ -243,6 +310,22 @@ Panel  Screen  Taskleiste  Tray
 ";
         assert_eq!(table, expected);
         assert_eq!(exit_code_for(&report), EXIT_IN_SYNC);
+    }
+
+    #[test]
+    fn describes_events_for_the_log() {
+        let report = Report::parse(MIXED).expect("fixture parses");
+        let status = |report: Report| AppEvent::Status {
+            report,
+            last_sync: None,
+        };
+        assert_eq!(
+            describe(&status(Report::parse(LIVE).expect("parses"))),
+            "status: all in sync"
+        );
+        assert!(describe(&status(report)).contains("differ or failed"));
+        assert_eq!(describe(&AppEvent::AutoSync(false)), "auto-sync: off");
+        assert_eq!(describe(&AppEvent::Error("x".into())), "error: x");
     }
 
     #[test]
