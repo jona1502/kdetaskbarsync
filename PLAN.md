@@ -4,7 +4,8 @@ Kleine Tray-App für KDE Plasma 6, die **angepinnte Programme der Taskleiste** u
 
 ## Ziel
 
-- Das Panel auf dem **Hauptmonitor (Screen 0) ist Master**.
+- Das Panel auf dem **Hauptmonitor (Screen 0) ist Master** (Hauptmonitor-Modus, bleibt wählbar).
+- Geplant (Phase 4): **Jeder Monitor kann Quelle sein.** Eine Änderung auf irgendeinem Panel wird überall übernommen („letzte Änderung gewinnt“), Umsortieren möglichst in Echtzeit. Design: [docs/multi-source.md](docs/multi-source.md).
 - Alle anderen Panels übernehmen die Einstellungen des Masters: **Taskleiste** (Launcher, Gruppierung, Sortierung …) und **System-Tray** (aktivierte Einträge, sichtbare/ausgeblendete Icons).
 - Sync nur in eine Richtung. Änderungen auf Nebenmonitoren werden überschrieben.
 - Wechselt der Hauptmonitor, wechselt der Master automatisch mit.
@@ -63,7 +64,7 @@ Ein JS-Skript läuft dabei in plasmashell:
 
 ### Sync-Regel
 
-> Für jeden Widget-Typ in der Sync-Liste: Kopiere alle Config-Keys der Gruppe `General` vom Widget im Master-Panel in jedes andere Panel, das **dasselbe Widget hat**.
+> Hauptmonitor-Modus: Für jeden Widget-Typ in der Sync-Liste: Kopiere alle Config-Keys der Gruppe `General` vom Widget im Master-Panel in jedes andere Panel, das **dasselbe Widget hat**.
 
 Sync-Liste:
 - `org.kde.plasma.icontasks`
@@ -143,6 +144,25 @@ Details: [docs/phase0-findings.md](docs/phase0-findings.md)
 - [x] Schalter „Mit Plasma starten“
 - [x] Installation nach `~/.local/bin` (Anleitung im README)
 - [x] Optional: PKGBUILD fürs AUR (`packaging/arch/PKGBUILD`)
+
+### Phase 4 – Jeder Monitor als Quelle & Echtzeit-Umsortieren
+Design: [docs/multi-source.md](docs/multi-source.md)
+- [ ] `sync.js` v2: `config`/`canon`/`fp`, `DESIRED`/`EXPECT`/`TARGETS`
+- [ ] `config.rs`
+- [ ] `snapshot.rs`
+- [ ] `ReorderStrategy`-Refactor
+- [ ] Planner (rein, getestet)
+- [ ] Worker-Integration
+- [ ] Latenz: Debounce senken, Timing-Logs, ggf. Polling
+- [ ] Live-Reorder-Strategie
+- [ ] Quellmodus-UI (Schalter, „Quelle“, Konflikt-Hinweis)
+- [ ] Doku
+
+### Phase 5 – App-Icon
+- [ ] Konzept 3: Sync-Ring um eine Taskleiste, Pause-Abzeichen
+- [ ] Tray-Icon über `IconThemePath`
+- [ ] Wayland `app_id`
+- [ ] Paketierung
 
 ## Offene Punkte / Risiken
 
