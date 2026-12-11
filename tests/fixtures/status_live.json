@@ -1,0 +1,61 @@
+{
+  "mode": "status",
+  "plasma": "6.8.4",
+  "master": {
+    "panel": 179,
+    "screen": 0,
+    "candidates": 1
+  },
+  "results": [
+    {
+      "panel": 179,
+      "screen": 0,
+      "type": "org.kde.plasma.icontasks",
+      "widget": 182,
+      "status": "master",
+      "changedKeys": []
+    },
+    {
+      "panel": 179,
+      "screen": 0,
+      "type": "org.kde.plasma.systemtray",
+      "widget": 184,
+      "status": "master",
+      "changedKeys": []
+    },
+    {
+      "panel": 104,
+      "screen": 1,
+      "type": "org.kde.plasma.icontasks",
+      "widget": 107,
+      "status": "in_sync",
+      "changedKeys": []
+    },
+    {
+      "panel": 104,
+      "screen": 1,
+      "type": "org.kde.plasma.systemtray",
+      "widget": null,
+      "status": "missing",
+      "changedKeys": []
+    },
+    {
+      "panel": 79,
+      "screen": 2,
+      "type": "org.kde.plasma.icontasks",
+      "widget": 82,
+      "status": "in_sync",
+      "changedKeys": []
+    },
+    {
+      "panel": 79,
+      "screen": 2,
+      "type": "org.kde.plasma.systemtray",
+      "widget": null,
+      "status": "missing",
+      "changedKeys": []
+    }
+  ],
+  "skipped": [],
+  "errors": []
+}

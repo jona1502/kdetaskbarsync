@@ -1,1 +1,539 @@
 //! Plasma D-Bus access: runs scripts via `evaluateScript` and parses the JSON result.
+
+use std::error::Error as StdError;
+use std::fmt;
+
+use serde::Deserialize;
+use zbus::blocking::Connection;
+
+const SERVICE: &str = "org.kde.plasmashell";
+const PATH: &str = "/PlasmaShell";
+const INTERFACE: &str = "org.kde.PlasmaShell";
+
+/// The script, embedded at build time. It expects a `var MODE = "...";` line in front.
+const SYNC_JS: &str = include_str!("sync.js");
+
+/// Everything that can go wrong when talking to plasmashell.
+#[derive(Debug)]
+pub enum PlasmaError {
+    /// Could not connect to the session bus (or another transport-level failure).
+    Connection(zbus::Error),
+    /// The session bus is reachable but `org.kde.plasmashell` is not running (yet).
+    NotRunning,
+    /// plasmashell rejected or failed the script (D-Bus error `Failed`); carries its message.
+    Script(String),
+    /// The script ran but its output was not the expected JSON.
+    Parse(serde_json::Error),
+}
+
+impl PlasmaError {
+    /// True if retrying later may help (plasmashell not up yet or bus hiccup).
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::NotRunning | Self::Connection(_))
+    }
+
+    /// Classifies a D-Bus error returned by the `evaluateScript` call.
+    fn from_call(err: zbus::Error) -> Self {
+        use zbus::fdo::Error as Fdo;
+        const FDO_PREFIX: &str = "org.freedesktop.DBus.Error.";
+        match &err {
+            zbus::Error::FDO(fdo) => match fdo.as_ref() {
+                Fdo::ServiceUnknown(_) | Fdo::NameHasNoOwner(_) => Self::NotRunning,
+                Fdo::Failed(msg) => Self::Script(msg.clone()),
+                _ => Self::Connection(err),
+            },
+            zbus::Error::MethodError(name, detail, _) => {
+                let msg = detail.clone().unwrap_or_default();
+                match name.as_str().strip_prefix(FDO_PREFIX) {
+                    Some("ServiceUnknown" | "NameHasNoOwner") => Self::NotRunning,
+                    Some("Failed") => Self::Script(msg),
+                    _ => Self::Connection(err),
+                }
+            }
+            _ => Self::Connection(err),
+        }
+    }
+}
+
+impl fmt::Display for PlasmaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connection(e) => write!(f, "D-Bus connection failed: {e}"),
+            Self::NotRunning => write!(f, "plasmashell is not running"),
+            Self::Script(msg) => write!(f, "plasma script failed: {msg}"),
+            Self::Parse(e) => write!(f, "could not parse script output: {e}"),
+        }
+    }
+}
+
+impl StdError for PlasmaError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Connection(e) => Some(e),
+            Self::Parse(e) => Some(e),
+            Self::NotRunning | Self::Script(_) => None,
+        }
+    }
+}
+
+impl From<serde_json::Error> for PlasmaError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Parse(e)
+    }
+}
+
+/// Script mode; selects what `sync.js` does and is what the caller prepends as `var MODE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Read only: report which widgets differ from the master.
+    Status,
+    /// Write differing values to the other panels.
+    Sync,
+}
+
+/// Outcome for one widget type on one panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// This is the master widget the others are compared against.
+    Master,
+    /// Identical to the master.
+    InSync,
+    /// Differs from the master.
+    Differs,
+    /// The panel has no widget of this type (nothing is added).
+    Missing,
+    /// Reading or writing this widget threw in the script.
+    Error,
+}
+
+impl Mode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Sync => "sync",
+        }
+    }
+}
+
+/// Builds the full script for `mode`: the `var MODE` line followed by `sync.js`.
+fn build_script(mode: Mode) -> String {
+    format!("var MODE = \"{}\";\n{SYNC_JS}", mode.as_str())
+}
+
+/// The panel all other panels are synced from.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Master {
+    pub panel: u32,
+    pub screen: i32,
+    /// Number of panels found on screen 0 (the first with a watched widget wins).
+    pub candidates: u32,
+}
+
+/// One entry of `results`: a widget type on a panel.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetResult {
+    pub panel: u32,
+    pub screen: i32,
+    /// Plasma applet plugin id, e.g. `org.kde.plasma.icontasks`.
+    #[serde(rename = "type")]
+    pub widget_type: String,
+    /// Widget id; `None` for `missing`.
+    pub widget: Option<u32>,
+    pub status: Status,
+    /// Keys written by this run (sync mode only).
+    #[serde(default)]
+    pub changed_keys: Vec<String>,
+    /// Keys that differ from the master.
+    #[serde(default)]
+    pub diff_keys: Option<Vec<String>>,
+    /// Re-read after writing: true if the widget now matches the master (sync mode only).
+    #[serde(default)]
+    pub verified_in_sync: Option<bool>,
+    /// Written keys whose lists differ only in order (taskmanager ignores those live).
+    #[serde(default)]
+    pub reorder_only_keys: Option<Vec<String>>,
+    /// Keys that differ but cannot be written (master lacks a scalar the target has).
+    #[serde(default)]
+    pub unresolved_keys: Option<Vec<String>>,
+    /// Script exception text for `error`.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// A panel the script did not look at.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Skipped {
+    pub panel: u32,
+    pub screen: i32,
+    pub reason: String,
+}
+
+/// Parsed output of `sync.js`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Report {
+    pub mode: Mode,
+    /// plasmashell version.
+    pub plasma: String,
+    pub master: Master,
+    #[serde(default)]
+    pub results: Vec<WidgetResult>,
+    #[serde(default)]
+    pub skipped: Vec<Skipped>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+impl Report {
+    /// Parses the JSON printed by `sync.js` (surrounding whitespace is fine).
+    pub fn parse(json: &str) -> Result<Self, PlasmaError> {
+        Ok(serde_json::from_str(json.trim())?)
+    }
+}
+
+/// Widget plugin ids that make up the "taskbar" column (either task manager flavour).
+const TASKBAR_TYPES: [&str; 2] = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager"];
+const TRAY_TYPE: &str = "org.kde.plasma.systemtray";
+
+/// One row of the UI table: a panel with the state of its taskbar and tray widgets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelRow<'a> {
+    pub panel: u32,
+    pub screen: i32,
+    pub is_master: bool,
+    /// Task manager result, `None` if the master has no such widget type.
+    pub taskbar: Option<&'a WidgetResult>,
+    /// System tray result, `None` if the master has no such widget type.
+    pub tray: Option<&'a WidgetResult>,
+}
+
+impl WidgetResult {
+    /// True if a sync run would write something for this widget.
+    pub fn needs_sync(&self) -> bool {
+        if self.status != Status::Differs {
+            return false;
+        }
+        let unresolved = self.unresolved_keys.as_deref().unwrap_or_default();
+        match &self.diff_keys {
+            Some(keys) => keys.iter().any(|k| !unresolved.contains(k)),
+            None => true,
+        }
+    }
+
+    fn is_taskbar(&self) -> bool {
+        TASKBAR_TYPES.contains(&self.widget_type.as_str())
+    }
+
+    fn is_tray(&self) -> bool {
+        self.widget_type == TRAY_TYPE
+    }
+}
+
+impl Report {
+    /// True if every compared widget matches the master (`missing` widgets are ignored,
+    /// they cannot be fixed by syncing) and the script reported no errors.
+    pub fn is_all_in_sync(&self) -> bool {
+        self.errors.is_empty()
+            && self
+                .results
+                .iter()
+                .all(|w| !matches!(w.status, Status::Differs | Status::Error))
+    }
+
+    /// True if a sync run would change at least one widget.
+    pub fn needs_sync(&self) -> bool {
+        self.results.iter().any(WidgetResult::needs_sync)
+    }
+
+    /// True if any written key was only reordered (needs the later two-step workaround).
+    pub fn has_reorder_only(&self) -> bool {
+        self.results
+            .iter()
+            .any(|w| w.reorder_only_keys.as_ref().is_some_and(|k| !k.is_empty()))
+    }
+
+    /// Results grouped per panel (in script order: master first, then by screen and id).
+    pub fn panel_rows(&self) -> Vec<PanelRow<'_>> {
+        let mut rows: Vec<PanelRow<'_>> = Vec::new();
+        for w in &self.results {
+            let idx = match rows.iter().position(|r| r.panel == w.panel) {
+                Some(i) => i,
+                None => {
+                    rows.push(PanelRow {
+                        panel: w.panel,
+                        screen: w.screen,
+                        is_master: w.panel == self.master.panel,
+                        taskbar: None,
+                        tray: None,
+                    });
+                    rows.len() - 1
+                }
+            };
+            let row = &mut rows[idx];
+            if w.is_taskbar() {
+                row.taskbar = Some(w);
+            } else if w.is_tray() {
+                row.tray = Some(w);
+            }
+        }
+        rows
+    }
+}
+
+/// Client for plasmashell's scripting interface; holds one session-bus connection.
+pub struct Plasma {
+    conn: Connection,
+}
+
+impl Plasma {
+    /// Connects to the session bus. Does not require plasmashell to be running yet.
+    pub fn connect() -> Result<Self, PlasmaError> {
+        let conn = Connection::session().map_err(PlasmaError::Connection)?;
+        Ok(Self { conn })
+    }
+
+    /// Read-only: compares all panels against the master.
+    pub fn status(&self) -> Result<Report, PlasmaError> {
+        self.run(Mode::Status)
+    }
+
+    /// Writes differing values from the master to the other panels.
+    pub fn sync(&self) -> Result<Report, PlasmaError> {
+        self.run(Mode::Sync)
+    }
+
+    fn run(&self, mode: Mode) -> Result<Report, PlasmaError> {
+        let script = build_script(mode);
+        let reply = self
+            .conn
+            .call_method(
+                Some(SERVICE),
+                PATH,
+                Some(INTERFACE),
+                "evaluateScript",
+                &(script.as_str(),),
+            )
+            .map_err(PlasmaError::from_call)?;
+        let output: String = reply
+            .body()
+            .deserialize()
+            .map_err(PlasmaError::Connection)?;
+        let report = Report::parse(&output)?;
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIVE: &str = include_str!("../tests/fixtures/status_live.json");
+    const MIXED: &str = include_str!("../tests/fixtures/sync_mixed.json");
+    const MINIMAL: &str = include_str!("../tests/fixtures/status_minimal.json");
+
+    fn find<'a>(r: &'a Report, panel: u32, ty: &str) -> &'a WidgetResult {
+        r.results
+            .iter()
+            .find(|w| w.panel == panel && w.widget_type.ends_with(ty))
+            .expect("result present in fixture")
+    }
+
+    #[test]
+    fn parses_live_status_output() {
+        let r = Report::parse(LIVE).expect("live fixture parses");
+        assert_eq!(r.mode, Mode::Status);
+        assert_eq!(r.master.panel, 179);
+        assert_eq!(r.results.len(), 6);
+        assert_eq!(find(&r, 179, "icontasks").status, Status::Master);
+        assert_eq!(find(&r, 104, "icontasks").status, Status::InSync);
+        let missing = find(&r, 104, "systemtray");
+        assert_eq!(missing.status, Status::Missing);
+        assert_eq!(missing.widget, None);
+    }
+
+    #[test]
+    fn parses_every_status_and_optional_field() {
+        let r = Report::parse(MIXED).expect("mixed fixture parses");
+        assert_eq!(r.mode, Mode::Sync);
+        assert_eq!(r.master.candidates, 2);
+
+        let reorder = find(&r, 104, "icontasks");
+        assert_eq!(reorder.status, Status::Differs);
+        assert_eq!(reorder.changed_keys, ["launchers", "maxStripes"]);
+        assert_eq!(reorder.diff_keys.as_deref().map(<[_]>::len), Some(2));
+        assert_eq!(reorder.verified_in_sync, Some(true));
+        assert_eq!(
+            reorder.reorder_only_keys.as_deref(),
+            Some(&["launchers".to_string()][..])
+        );
+
+        let tray = find(&r, 104, "systemtray");
+        assert_eq!(tray.verified_in_sync, Some(false));
+        assert_eq!(
+            tray.unresolved_keys.as_deref(),
+            Some(&["iconSpacing".to_string()][..])
+        );
+
+        assert_eq!(find(&r, 79, "systemtray").status, Status::Missing);
+        let err = find(&r, 90, "icontasks");
+        assert_eq!(err.status, Status::Error);
+        assert!(
+            err.error
+                .as_deref()
+                .is_some_and(|e| e.contains("TypeError"))
+        );
+
+        assert_eq!(r.skipped.len(), 2);
+        assert_eq!(r.skipped[0].screen, -1);
+        assert_eq!(r.errors.len(), 1);
+    }
+
+    #[test]
+    fn absent_optional_fields_default() {
+        let r = Report::parse(MINIMAL).expect("minimal fixture parses");
+        let w = &r.results[0];
+        assert!(w.changed_keys.is_empty());
+        assert!(w.diff_keys.is_none() && w.verified_in_sync.is_none());
+        assert!(w.reorder_only_keys.is_none() && w.unresolved_keys.is_none());
+        assert!(w.error.is_none());
+        assert!(r.skipped.is_empty() && r.errors.is_empty());
+    }
+
+    #[test]
+    fn tolerates_trailing_newline() {
+        assert!(Report::parse(&format!("{MINIMAL}\n")).is_ok());
+    }
+
+    #[test]
+    fn rejects_garbage_and_unknown_status() {
+        assert!(matches!(
+            Report::parse("not json"),
+            Err(PlasmaError::Parse(_))
+        ));
+        assert!(matches!(Report::parse(""), Err(PlasmaError::Parse(_))));
+        let bad = MINIMAL.replace("in_sync", "weird");
+        assert!(matches!(Report::parse(&bad), Err(PlasmaError::Parse(_))));
+    }
+
+    #[test]
+    fn sync_state_helpers() {
+        let live = Report::parse(LIVE).expect("parses");
+        assert!(live.is_all_in_sync());
+        assert!(!live.needs_sync());
+        assert!(!live.has_reorder_only());
+
+        let mixed = Report::parse(MIXED).expect("parses");
+        assert!(!mixed.is_all_in_sync());
+        assert!(mixed.needs_sync());
+        assert!(mixed.has_reorder_only());
+    }
+
+    #[test]
+    fn unresolved_only_difference_needs_no_sync() {
+        let mut r = Report::parse(MIXED).expect("parses");
+        r.results.retain(|w| w.panel == 104);
+        r.results[0].status = Status::InSync;
+        let tray = &mut r.results[1];
+        tray.diff_keys = Some(vec!["iconSpacing".into()]);
+        assert!(!tray.needs_sync());
+        assert!(!r.needs_sync());
+        assert!(!r.is_all_in_sync());
+    }
+
+    #[test]
+    fn groups_results_into_panel_rows() {
+        let r = Report::parse(MIXED).expect("parses");
+        let rows = r.panel_rows();
+        let panels: Vec<u32> = rows.iter().map(|r| r.panel).collect();
+        assert_eq!(panels, [179, 104, 79, 90]);
+        assert!(rows[0].is_master && !rows[1].is_master);
+        assert_eq!(rows[1].taskbar.map(|w| w.status), Some(Status::Differs));
+        assert_eq!(rows[1].tray.map(|w| w.status), Some(Status::Differs));
+        assert_eq!(rows[2].tray.map(|w| w.status), Some(Status::Missing));
+        assert!(rows[3].tray.is_none());
+    }
+
+    #[test]
+    fn script_starts_with_mode_line() {
+        let status = build_script(Mode::Status);
+        assert!(status.starts_with("var MODE = \"status\";\n"));
+        assert!(status.ends_with(SYNC_JS));
+        let sync = build_script(Mode::Sync);
+        assert!(sync.starts_with("var MODE = \"sync\";\n"));
+        assert!(sync[sync.find('\n').unwrap_or(0) + 1..] == *SYNC_JS);
+    }
+
+    #[test]
+    fn classifies_dbus_errors() {
+        use zbus::fdo::Error as Fdo;
+        let fdo = |e: Fdo| PlasmaError::from_call(zbus::Error::FDO(Box::new(e)));
+        assert!(matches!(
+            fdo(Fdo::ServiceUnknown("x".into())),
+            PlasmaError::NotRunning
+        ));
+        assert!(matches!(
+            fdo(Fdo::NameHasNoOwner("x".into())),
+            PlasmaError::NotRunning
+        ));
+        assert!(matches!(
+            fdo(Fdo::Failed("boom".into())),
+            PlasmaError::Script(m) if m == "boom"
+        ));
+        assert!(matches!(
+            fdo(Fdo::AccessDenied("no".into())),
+            PlasmaError::Connection(_)
+        ));
+        assert!(matches!(
+            PlasmaError::from_call(zbus::Error::InvalidReply),
+            PlasmaError::Connection(_)
+        ));
+    }
+
+    #[test]
+    fn error_display_and_retry() {
+        assert!(PlasmaError::NotRunning.is_retryable());
+        let script = PlasmaError::Script("ReferenceError: x".into());
+        assert!(!script.is_retryable());
+        assert!(script.to_string().contains("ReferenceError: x"));
+        let parse = Report::parse("{").expect_err("invalid json");
+        assert!(!parse.is_retryable());
+        assert!(StdError::source(&parse).is_some());
+    }
+
+    /// Needs a running plasmashell; read-only (status mode only).
+    /// Run with `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "needs a live plasmashell session"]
+    fn live_status() {
+        let report = Plasma::connect()
+            .expect("session bus")
+            .status()
+            .expect("status against plasmashell");
+        assert_eq!(report.mode, Mode::Status);
+        assert_eq!(report.master.screen, 0);
+        assert!(!report.panel_rows().is_empty());
+        eprintln!("{report:#?}");
+    }
+
+    /// Needs only a session bus: a call to a missing service must classify as `NotRunning`.
+    #[test]
+    #[ignore = "needs a session bus"]
+    fn live_missing_service_is_not_running() {
+        let conn = Connection::session().expect("session bus");
+        let err = conn
+            .call_method(
+                Some("org.kde.doesnotexist"),
+                PATH,
+                Some(INTERFACE),
+                "x",
+                &(),
+            )
+            .expect_err("no such service");
+        assert!(matches!(
+            PlasmaError::from_call(err),
+            PlasmaError::NotRunning
+        ));
+    }
+}

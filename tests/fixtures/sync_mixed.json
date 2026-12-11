@@ -1,0 +1,34 @@
+{
+  "mode": "sync",
+  "plasma": "6.8.4",
+  "master": { "panel": 179, "screen": 0, "candidates": 2 },
+  "results": [
+    { "panel": 179, "screen": 0, "type": "org.kde.plasma.icontasks", "widget": 182, "status": "master", "changedKeys": [] },
+    { "panel": 179, "screen": 0, "type": "org.kde.plasma.systemtray", "widget": 184, "status": "master", "changedKeys": [] },
+    {
+      "panel": 104, "screen": 1, "type": "org.kde.plasma.icontasks", "widget": 107, "status": "differs",
+      "changedKeys": ["launchers", "maxStripes"],
+      "diffKeys": ["launchers", "maxStripes"],
+      "verifiedInSync": true,
+      "reorderOnlyKeys": ["launchers"]
+    },
+    {
+      "panel": 104, "screen": 1, "type": "org.kde.plasma.systemtray", "widget": 110, "status": "differs",
+      "changedKeys": ["hiddenItems"],
+      "diffKeys": ["hiddenItems", "iconSpacing"],
+      "verifiedInSync": false,
+      "unresolvedKeys": ["iconSpacing"]
+    },
+    { "panel": 79, "screen": 2, "type": "org.kde.plasma.icontasks", "widget": 82, "status": "in_sync", "changedKeys": [] },
+    { "panel": 79, "screen": 2, "type": "org.kde.plasma.systemtray", "widget": null, "status": "missing", "changedKeys": [] },
+    {
+      "panel": 90, "screen": 3, "type": "org.kde.plasma.icontasks", "widget": 91, "status": "error",
+      "changedKeys": [], "error": "TypeError: Cannot read property 'length' of undefined"
+    }
+  ],
+  "skipped": [
+    { "panel": 200, "screen": -1, "reason": "screen -1 (not on a screen)" },
+    { "panel": 201, "screen": 0, "reason": "additional panel on master screen" }
+  ],
+  "errors": ["panel 90 widget 91: TypeError: Cannot read property 'length' of undefined"]
+}
