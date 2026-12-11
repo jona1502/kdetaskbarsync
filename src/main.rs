@@ -1,27 +1,20 @@
 //! Entry point: command line front end for the sync core.
 //!
+//! * no arguments: the tray app (tray icon, window, auto-sync).
+//! * `--headless`: the same sync core without any UI, logging to stderr.
 //! * `--status`: print a table of all panels and exit (0 in sync, 1 differs, 2 error).
 //! * `--sync`: sync once, print the table and exit (same exit codes).
-//! * no arguments: headless daemon (file watcher + app worker) that logs to stderr.
 
 mod app;
-// Not wired up yet: the "start with Plasma" switch comes with the UI (Phase 3).
-#[allow(dead_code)]
 mod autostart;
 mod instance;
 mod plasma;
 mod state;
-mod watcher;
-// UI layer: not wired up yet, see examples/ui_demo.rs for a standalone demo.
 mod tray;
-// Not wired up yet.
-#[allow(dead_code)]
 mod tray_app;
-#[allow(dead_code)]
 mod ui;
-// Not wired up yet, see the tray app.
-#[allow(dead_code)]
 mod view;
+mod watcher;
 
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -43,7 +36,8 @@ const HELP: &str = "\
 kdetaskbarsync - keeps the taskbar and system tray of all Plasma panels in sync with the panel on screen 0
 
 USAGE:
-    kdetaskbarsync             run as headless daemon (stop it with SIGTERM/kill)
+    kdetaskbarsync             start the tray app (tray icon, window, auto-sync)
+    kdetaskbarsync --headless  run without any UI, logging to stderr (stop it with SIGTERM/kill)
     kdetaskbarsync --status    print the sync status of all panels and exit
     kdetaskbarsync --sync      sync once, print the status and exit
     kdetaskbarsync --help      show this help
@@ -57,7 +51,8 @@ EXIT CODES (--status, --sync):
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
-    Daemon,
+    Tray,
+    Headless,
     Status,
     Sync,
     Help,
@@ -68,7 +63,8 @@ enum Command {
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String> {
     let mut args = args.into_iter();
     let command = match args.next().as_deref() {
-        None => Command::Daemon,
+        None => Command::Tray,
+        Some("--headless") => Command::Headless,
         Some("--status") => Command::Status,
         Some("--sync") => Command::Sync,
         Some("--help" | "-h") => Command::Help,
@@ -214,10 +210,10 @@ fn describe(event: &AppEvent) -> String {
 
 /// Headless mode: file watcher plus app worker, events are logged to stderr.
 ///
-/// There is no signal handling yet (no crate for it), so the process runs until it is
-/// killed; the tray icon will provide "Quit". The worker only writes the state file
+/// There is no signal handling (no crate for it), so the process runs until it is
+/// killed (the tray app has "Beenden" instead). The worker only writes the state file
 /// atomically, so being killed at any point is safe.
-fn run_daemon() -> u8 {
+fn run_headless() -> u8 {
     let (event_tx, event_rx) = mpsc::channel();
     let worker = match app::spawn(State::load(), move |event| {
         // The receiver only goes away when main exits.
@@ -269,7 +265,8 @@ fn main() -> ExitCode {
         }
         Command::Status => run_status(),
         Command::Sync => run_sync(),
-        Command::Daemon => run_daemon(),
+        Command::Tray => tray_app::run(),
+        Command::Headless => run_headless(),
     };
     ExitCode::from(code)
 }
@@ -287,7 +284,8 @@ mod tests {
 
     #[test]
     fn parses_commands() {
-        assert_eq!(args(&[]), Ok(Command::Daemon));
+        assert_eq!(args(&[]), Ok(Command::Tray));
+        assert_eq!(args(&["--headless"]), Ok(Command::Headless));
         assert_eq!(args(&["--status"]), Ok(Command::Status));
         assert_eq!(args(&["--sync"]), Ok(Command::Sync));
         assert_eq!(args(&["--help"]), Ok(Command::Help));
