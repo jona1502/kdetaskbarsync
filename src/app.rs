@@ -124,10 +124,16 @@ impl AppHandle {
 
 /// Starts the worker on its own thread. It connects to plasmashell (retrying with backoff
 /// while that is not possible), reports to `observer` and persists `state` changes.
+/// With `trace` it logs the timing of every check (trigger, fingerprints, status, plan,
+/// sync, verify) to stderr.
 ///
 /// `observer` runs on the worker thread: keep it short (forward into a channel or
 /// `slint::invoke_from_event_loop`).
-pub fn spawn(state: State, observer: impl Fn(AppEvent) + Send + 'static) -> io::Result<AppHandle> {
+pub fn spawn(
+    state: State,
+    trace: bool,
+    observer: impl Fn(AppEvent) + Send + 'static,
+) -> io::Result<AppHandle> {
     let (tx, rx) = mpsc::channel();
     let join = thread::Builder::new().name("app".into()).spawn(move || {
         Worker::new(
@@ -138,6 +144,7 @@ pub fn spawn(state: State, observer: impl Fn(AppEvent) + Send + 'static) -> io::
             observer,
             Timing::default(),
         )
+        .with_trace(trace)
         .run();
     })?;
     Ok(AppHandle { tx, join })
@@ -251,6 +258,62 @@ impl Persist {
     }
 }
 
+/// Timing of one pass from trigger to done, for the `--headless` log.
+#[derive(Default)]
+struct Trace {
+    enabled: bool,
+    /// When the pass began and what started it.
+    started: Option<(Instant, &'static str)>,
+    last: Option<Instant>,
+    /// Time since the previous mark, per step.
+    marks: Vec<(&'static str, Duration)>,
+}
+
+impl Trace {
+    /// Starts a pass unless one is running (a check inside a gated event keeps the event as trigger).
+    fn begin(&mut self, trigger: &'static str) {
+        if self.enabled && self.started.is_none() {
+            let now = Instant::now();
+            self.started = Some((now, trigger));
+            self.last = Some(now);
+            self.marks.clear();
+        }
+    }
+
+    /// Ends the current step.
+    fn mark(&mut self, step: &'static str) {
+        if let (Some(_), Some(last)) = (self.started, self.last) {
+            let now = Instant::now();
+            self.marks.push((step, now.saturating_duration_since(last)));
+            self.last = Some(now);
+        }
+    }
+
+    fn discard(&mut self) {
+        self.started = None;
+    }
+
+    /// Ends the pass and returns its log line.
+    fn finish(&mut self, note: &str) -> Option<String> {
+        let (started, trigger) = self.started.take()?;
+        Some(trace_line(trigger, &self.marks, started.elapsed(), note))
+    }
+}
+
+/// `inotify: fp=3.2ms status=41.0ms plan=0.1ms sync=58.3ms verify=40.2ms done=143.0ms`
+fn trace_line(trigger: &str, marks: &[(&str, Duration)], total: Duration, note: &str) -> String {
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let mut line = format!("{trigger}:");
+    for (step, took) in marks {
+        line.push_str(&format!(" {step}={:.1}ms", ms(*took)));
+    }
+    line.push_str(&format!(" done={:.1}ms", ms(total)));
+    if !note.is_empty() {
+        line.push_str(&format!(" ({note})"));
+    }
+    line
+}
+
 /// How one check cycle ended.
 enum Cycle {
     Done,
@@ -275,6 +338,7 @@ struct Worker<P, C> {
     last_seen: HashMap<u32, String>,
     /// How long the last fingerprint call took (for the duty cap).
     last_fp: Duration,
+    trace: Trace,
     /// Per widget type: the panels that were the source of the latest syncs (consecutive
     /// duplicates dropped) and when. See `flip_flopping`.
     sources: HashMap<String, VecDeque<(Instant, u32)>>,
@@ -317,6 +381,7 @@ where
             recently_written: HashMap::new(),
             last_seen: HashMap::new(),
             last_fp: Duration::ZERO,
+            trace: Trace::default(),
             sources: HashMap::new(),
             halted: HashSet::new(),
             emit: Box::new(emit),
@@ -326,6 +391,19 @@ where
             last_error: None,
             last_sync: None,
             stuck_syncs: 0,
+        }
+    }
+
+    /// Logs the timing of every check to stderr.
+    fn with_trace(mut self, on: bool) -> Self {
+        self.trace.enabled = on;
+        self
+    }
+
+    /// Prints the log line of the running pass, if tracing is on.
+    fn finish_trace(&mut self, note: &str) {
+        if let Some(line) = self.trace.finish(note) {
+            eprintln!("kdetaskbarsync: trace: {line}");
         }
     }
 
@@ -372,11 +450,20 @@ where
             Msg::ConfigChanged => {
                 // Plasma also saves for reasons that change nothing we watch (and echoes our
                 // own writes): only a changed fingerprint is worth a status call.
-                if self.fingerprints_changed()?.is_some() {
-                    let auto = self.state.auto_sync;
-                    self.check(auto)
-                } else {
-                    Ok(())
+                self.trace.begin("inotify");
+                match self.fingerprints_changed() {
+                    Ok(Some(_)) => {
+                        let auto = self.state.auto_sync;
+                        self.check(auto)
+                    }
+                    Ok(None) => {
+                        self.finish_trace("unchanged");
+                        Ok(())
+                    }
+                    Err(stop) => {
+                        self.trace.discard();
+                        Err(stop)
+                    }
                 }
             }
             Msg::SyncNow => {
@@ -444,6 +531,7 @@ where
             result
         })?;
         self.last_fp = took.get();
+        self.trace.mark("fp");
         let seen: HashMap<u32, String> = report
             .results
             .into_iter()
@@ -457,10 +545,17 @@ where
         if !self.pollable() {
             return Ok(());
         }
+        self.trace.begin("poll");
         let seen = match self.fingerprints_changed() {
             Ok(Some(seen)) => seen,
-            Ok(None) | Err(Stop::Failed) => return Ok(()),
-            Err(stop) => return Err(stop),
+            Ok(None) | Err(Stop::Failed) => {
+                self.trace.discard(); // quiet polls are not logged
+                return Ok(());
+            }
+            Err(stop) => {
+                self.trace.discard();
+                return Err(stop);
+            }
         };
         match self.check(true) {
             Err(Stop::Failed) => {
@@ -475,6 +570,13 @@ where
     /// Runs one check cycle: read the status, let the planner decide and, if `allow_sync`,
     /// apply the plan. A cycle that finds a widget changed under its feet is repeated.
     fn check(&mut self, allow_sync: bool) -> Res<()> {
+        self.trace.begin("check");
+        let result = self.check_rounds(allow_sync);
+        self.finish_trace("");
+        result
+    }
+
+    fn check_rounds(&mut self, allow_sync: bool) -> Res<()> {
         let mut retries = 0;
         loop {
             match self.cycle(allow_sync)? {
@@ -516,6 +618,7 @@ where
 
     fn cycle(&mut self, allow_sync: bool) -> Res<Cycle> {
         let report = self.read_status()?;
+        self.trace.mark("status");
         let now = Instant::now();
         self.recently_written
             .retain(|_, at| now.saturating_duration_since(*at) < RECENT_KEEP);
@@ -528,6 +631,7 @@ where
             settle: SETTLE,
             force_source: None,
         });
+        self.trace.mark("plan");
         if !allow_sync {
             // Display only: the planner's view of who changed, nothing is written or committed.
             self.emit_source(&plan, &report);
@@ -574,6 +678,7 @@ where
 
         let input = script_input(&syncing);
         let done = self.call(|p| p.sync_with(&input))?;
+        self.trace.mark("sync");
         self.last_sync = Some(SystemTime::now());
         let written = Instant::now();
         for w in done.results.iter().filter(|w| !w.changed_keys.is_empty()) {
@@ -593,6 +698,7 @@ where
         }
 
         let after = self.read_status()?;
+        self.trace.mark("verify");
         let synced: HashSet<&str> = syncing.iter().map(|tp| tp.widget_type.as_str()).collect();
         let converged = !after.results.iter().any(|w| {
             synced.contains(w.widget_type.as_str()) && (w.needs_sync() || w.status == Status::Error)
@@ -2388,5 +2494,44 @@ mod tests {
             ["status", "sync", "status"],
             "the desired state comes from a status call first"
         );
+    }
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+
+    #[test]
+    fn trace_line_lists_the_steps_in_order() {
+        let ms = Duration::from_millis;
+        let line = trace_line(
+            "inotify",
+            &[("fp", ms(3)), ("status", ms(41)), ("sync", ms(58))],
+            ms(110),
+            "",
+        );
+        assert_eq!(
+            line,
+            "inotify: fp=3.0ms status=41.0ms sync=58.0ms done=110.0ms"
+        );
+        assert!(trace_line("poll", &[], ms(1), "unchanged").ends_with("done=1.0ms (unchanged)"));
+    }
+
+    #[test]
+    fn a_disabled_trace_records_nothing() {
+        let mut trace = Trace::default();
+        trace.begin("poll");
+        trace.mark("fp");
+        assert!(trace.finish("").is_none());
+        let mut trace = Trace {
+            enabled: true,
+            ..Trace::default()
+        };
+        trace.begin("poll");
+        trace.begin("check"); // the running pass keeps its trigger
+        trace.mark("fp");
+        let line = trace.finish("").expect("a line");
+        assert!(line.starts_with("poll: fp="), "{line}");
+        assert!(trace.finish("").is_none(), "finished once");
     }
 }

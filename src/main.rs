@@ -1,7 +1,8 @@
 //! Entry point: command line front end for the sync core.
 //!
 //! * no arguments: the tray app (tray icon, window, auto-sync).
-//! * `--headless`: the same sync core without any UI, logging to stderr.
+//! * `--headless`: the same sync core without any UI, logging to stderr, including the timing
+//!   of every check (`trace:` lines).
 //! * `--status`: print a table of all panels and exit (0 in sync, 1 differs, 2 error).
 //! * `--sync`: sync once, print the table and exit (same exit codes).
 
@@ -44,7 +45,7 @@ kdetaskbarsync - keeps the taskbar and system tray of all Plasma panels in sync 
 
 USAGE:
     kdetaskbarsync             start the tray app (tray icon, window, auto-sync)
-    kdetaskbarsync --headless  run without any UI, logging to stderr (stop it with SIGTERM/kill)
+    kdetaskbarsync --headless  run without any UI, logging events and timings to stderr (stop it with SIGTERM/kill)
     kdetaskbarsync --status    print the sync status of all panels and exit
     kdetaskbarsync --sync      sync once, print the status and exit
     kdetaskbarsync --help      show this help
@@ -226,7 +227,7 @@ fn describe(event: &AppEvent) -> String {
 /// atomically, so being killed at any point is safe.
 fn run_headless() -> u8 {
     let (event_tx, event_rx) = mpsc::channel();
-    let worker = match app::spawn(State::load(), move |event| {
+    let worker = match app::spawn(State::load(), true, move |event| {
         // The receiver only goes away when main exits.
         let _ = event_tx.send(event);
     }) {
