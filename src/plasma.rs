@@ -860,6 +860,75 @@ mod tests {
         eprintln!("{report:#?}");
     }
 
+    /// Needs a running plasmashell; read-only. The fp mode must report exactly the fingerprints
+    /// of the status, and it must be cheap: its runtime is printed (it runs on plasmashell's
+    /// GUI thread). Run with `cargo test live_fp -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a live plasmashell session; read-only"]
+    fn live_fp_matches_status_and_is_cheap() {
+        use std::time::Instant;
+        let plasma = Plasma::connect().expect("session bus");
+        let status = plasma
+            .status_with(&ScriptInput {
+                desired: Some(plasma.status().expect("status").desired_from_master()),
+                ..ScriptInput::default()
+            })
+            .expect("status");
+        let fps = plasma.fingerprints().expect("fp");
+        assert!(fps.errors.is_empty(), "{:?}", fps.errors);
+        let mut compared = 0;
+        for w in status
+            .results
+            .iter()
+            .filter(|w| w.fp.is_some() && w.screen >= 0)
+        {
+            let entry = fps
+                .results
+                .iter()
+                .find(|e| Some(e.widget) == w.widget)
+                .expect("fp entry for every status widget");
+            assert_eq!(Some(&entry.fp), w.fp.as_ref(), "widget {:?}", w.widget);
+            compared += 1;
+        }
+        assert!(compared > 0);
+        assert_eq!(fps.results.len(), compared);
+
+        let time = |f: &dyn Fn()| {
+            let mut times: Vec<f64> = (0..30)
+                .map(|_| {
+                    let start = Instant::now();
+                    f();
+                    start.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            (times[0], times[times.len() / 2], times[times.len() - 1])
+        };
+        let (fp_min, fp_med, fp_max) = time(&|| {
+            plasma.fingerprints().expect("fp");
+        });
+        let (st_min, st_med, st_max) = time(&|| {
+            plasma.status().expect("status");
+        });
+        // the floor: a script that does nothing
+        let (nop_min, nop_med, nop_max) = time(&|| {
+            plasma
+                .conn
+                .call_method(
+                    Some(SERVICE),
+                    PATH,
+                    Some(INTERFACE),
+                    "evaluateScript",
+                    &("print(\"x\")",),
+                )
+                .expect("trivial script");
+        });
+        eprintln!("widgets: {compared}");
+        eprintln!("no-op  min/median/max: {nop_min:.1} / {nop_med:.1} / {nop_max:.1} ms");
+        eprintln!("fp     min/median/max: {fp_min:.1} / {fp_med:.1} / {fp_max:.1} ms");
+        eprintln!("status min/median/max: {st_min:.1} / {st_med:.1} / {st_max:.1} ms");
+    }
+
     /// Needs a running plasmashell. Exercises DESIRED/EXPECT/TARGETS against the live panels
     /// but only ever allows writes to panels that are NOT on screen 0, and only where nothing
     /// is expected to change: the panels are already in sync, the wrong-fingerprint and
