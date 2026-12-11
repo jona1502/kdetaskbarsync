@@ -12,14 +12,8 @@ use crate::snapshot::Snapshot;
 /// How long after our own write a widget is not trusted as a source (echo of the write).
 pub const SETTLE: Duration = Duration::from_secs(3);
 
-/// Which panel(s) may be the source of a change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SourceMode {
-    /// A change on any panel is propagated (last change wins, see the snapshot).
-    Any,
-    /// Only the primary panel is the source (legacy behaviour).
-    Primary,
-}
+/// Which panel(s) may be the source of a change (persisted in `state`).
+pub use crate::state::SourceMode;
 
 /// Everything `decide` looks at.
 #[derive(Debug, Clone)]
