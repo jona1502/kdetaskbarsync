@@ -351,4 +351,42 @@ mod tests {
         let bad = MINIMAL.replace("in_sync", "weird");
         assert!(matches!(Report::parse(&bad), Err(PlasmaError::Parse(_))));
     }
+
+    #[test]
+    fn sync_state_helpers() {
+        let live = Report::parse(LIVE).expect("parses");
+        assert!(live.is_all_in_sync());
+        assert!(!live.needs_sync());
+        assert!(!live.has_reorder_only());
+
+        let mixed = Report::parse(MIXED).expect("parses");
+        assert!(!mixed.is_all_in_sync());
+        assert!(mixed.needs_sync());
+        assert!(mixed.has_reorder_only());
+    }
+
+    #[test]
+    fn unresolved_only_difference_needs_no_sync() {
+        let mut r = Report::parse(MIXED).expect("parses");
+        r.results.retain(|w| w.panel == 104);
+        r.results[0].status = Status::InSync;
+        let tray = &mut r.results[1];
+        tray.diff_keys = Some(vec!["iconSpacing".into()]);
+        assert!(!tray.needs_sync());
+        assert!(!r.needs_sync());
+        assert!(!r.is_all_in_sync());
+    }
+
+    #[test]
+    fn groups_results_into_panel_rows() {
+        let r = Report::parse(MIXED).expect("parses");
+        let rows = r.panel_rows();
+        let panels: Vec<u32> = rows.iter().map(|r| r.panel).collect();
+        assert_eq!(panels, [179, 104, 79, 90]);
+        assert!(rows[0].is_master && !rows[1].is_master);
+        assert_eq!(rows[1].taskbar.map(|w| w.status), Some(Status::Differs));
+        assert_eq!(rows[1].tray.map(|w| w.status), Some(Status::Differs));
+        assert_eq!(rows[2].tray.map(|w| w.status), Some(Status::Missing));
+        assert!(rows[3].tray.is_none());
+    }
 }
