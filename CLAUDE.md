@@ -43,9 +43,11 @@ Im Zweifel nimmt der Orchestrator `medium`. Scheitert ein Worker, startet er den
 ## Git- und PR-Regeln
 
 - Jede Änderung geht per PR auf `main`. Kein direkter Push auf `main`. Einzige Ausnahme war der initiale Commit.
+- Squash-Merges sind im GitHub-Repo deaktiviert.
 - **Keine Squash-Merges.** Gemergt wird mit Merge-Commit, damit die einzelnen Commits erhalten bleiben. Commits auf dem Branch sind deshalb sauber und sinnvoll geschnitten. Keine „wip“- oder „fix typo“-Ketten: Review-Fixes werden vor dem PR in die passenden Commits eingearbeitet (`git commit --fixup` + `git rebase --autosquash`, nicht interaktiv).
 - **Claude merged nie.** Das macht der User.
 - Ein PR pro abgeschlossenem Task, möglichst klein und reviewbar.
+- **Viele kleine Commits:** Jeder logische Schritt bekommt einen eigenen Commit, z. B. Dependency hinzufügen, Modul-Stub, Logik, Tests, Doku. Jeder Commit kompiliert für sich. Lieber zehn kleine als ein großer Commit.
 - Commit-Messages auf Englisch im Stil von Conventional Commits (`feat: …`, `fix: …`, `chore: …`, `docs: …`).
 - PR-Beschreibung auf Deutsch mit den Abschnitten **Was**, **Warum** und **Getestet**.
 
