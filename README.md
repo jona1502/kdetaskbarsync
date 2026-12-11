@@ -1,1 +1,72 @@
 # kdetaskbarsync
+
+Kleine Tray-App für KDE Plasma 6: Das Panel auf dem Hauptmonitor (Screen 0) ist der **Master**. Taskleiste (angepinnte Programme und Einstellungen) und System-Tray (aktivierte, sichtbare und ausgeblendete Einträge) werden live auf alle anderen Panels geklont, die dasselbe Widget haben.
+
+Der Sync läuft nur in eine Richtung. Änderungen auf Nebenmonitoren werden überschrieben.
+
+## Funktionen
+
+- Tray-Icon: Linksklick öffnet das Fenster. Menü: Öffnen, Jetzt syncen, Automatisch syncen, Beenden.
+- Fenster mit Status-Tabelle je Panel und dem Button „Jetzt syncen“.
+- Schalter „Automatisch syncen“ und „Mit Plasma starten“ (Autostart).
+
+## Bedienung per Kommandozeile
+
+```
+kdetaskbarsync            # Tray-App starten
+kdetaskbarsync --status   # Status als Tabelle; Exit 0 = synchron, 1 = weicht ab, 2 = Fehler
+kdetaskbarsync --sync     # einmal syncen und beenden
+kdetaskbarsync --help
+kdetaskbarsync --version
+```
+
+## Voraussetzungen
+
+- KDE Plasma 6 (getestet mit 6.8.4)
+- Wayland oder X11
+- Rust stable zum Bauen
+
+## Installation
+
+Manuell:
+
+```
+cargo build --release
+install -Dm755 target/release/kdetaskbarsync ~/.local/bin/kdetaskbarsync
+```
+
+Arch Linux (baut die aktuelle Git-Version):
+
+```
+cd packaging/arch
+makepkg -si
+```
+
+Autostart schaltest du im Fenster mit „Mit Plasma starten“ ein.
+
+## Funktionsweise
+
+Die App liest und schreibt die Panel-Einstellungen über die Plasma-Scripting-API (D-Bus `org.kde.PlasmaShell.evaluateScript`). Mit inotify auf der `plasma-org.kde.plasma.desktop-appletsrc` erkennt sie Änderungen am Master und synct automatisch. Details und Messungen: [docs/phase0-findings.md](docs/phase0-findings.md).
+
+## Einschränkungen
+
+- Einstellungen der Tray-Unter-Applets (Batterie usw.) werden nicht synchronisiert.
+- Fehlt ein Widget auf einem Panel, wird es nicht hinzugefügt.
+- Eine reine Umsortierung der Launcher braucht einen Zwei-Schritt-Schreibvorgang und wirkt erst nach ca. 10 s.
+
+## Entwicklung
+
+Arbeitsweise und Plan: [CLAUDE.md](CLAUDE.md), [PLAN.md](PLAN.md). Quality-Gates vor jedem PR:
+
+```
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+```
+
+Hilfsskripte gegen die laufende plasmashell: `scripts/status.sh` (lesend) und `scripts/sync.sh` (schreibend, ändert sichtbar die Panels). UI ohne Plasma-Zugriff ansehen: `cargo run --example ui_demo -- --show`.
+
+## Lizenz
+
+MIT, siehe [LICENSE](LICENSE).
