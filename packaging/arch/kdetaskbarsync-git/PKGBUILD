@@ -1,0 +1,43 @@
+# Maintainer: jona1502
+pkgname=kdetaskbarsync-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Keeps pinned apps, taskbar settings and the system tray in sync across all KDE Plasma panels'
+arch=('x86_64')
+url='https://github.com/jona1502/kdetaskbarsync'
+license=('MIT')
+depends=('plasma-workspace' 'fontconfig' 'libxkbcommon' 'wayland' 'gcc-libs')
+makedepends=('cargo' 'git')
+provides=('kdetaskbarsync')
+conflicts=('kdetaskbarsync')
+source=("git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd kdetaskbarsync
+  printf '0.1.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd kdetaskbarsync
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd kdetaskbarsync
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/build"
+  cargo build --frozen --release
+}
+
+package() {
+  cd kdetaskbarsync
+  install -Dm755 target/release/kdetaskbarsync "$pkgdir/usr/bin/kdetaskbarsync"
+  install -Dm644 packaging/kdetaskbarsync.desktop "$pkgdir/usr/share/applications/kdetaskbarsync.desktop"
+  install -Dm644 assets/icons/kdetaskbarsync.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/kdetaskbarsync.svg"
+  install -Dm644 assets/icons/kdetaskbarsync-symbolic.svg "$pkgdir/usr/share/icons/hicolor/scalable/status/kdetaskbarsync-symbolic.svg"
+  install -Dm644 assets/icons/kdetaskbarsync-paused-symbolic.svg "$pkgdir/usr/share/icons/hicolor/scalable/status/kdetaskbarsync-paused-symbolic.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
