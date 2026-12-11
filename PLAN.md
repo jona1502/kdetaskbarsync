@@ -70,6 +70,7 @@ Sync-Liste:
 - `org.kde.plasma.icontasks`
 - `org.kde.plasma.taskmanager`
 - `org.kde.plasma.systemtray`: u. a. `extraItems`, `hiddenItems`, `shownItems`, `knownItems`
+- `org.kde.plasma.kickoff`, `org.kde.plasma.kicker`, `org.kde.plasma.kickerdash`: der Anwendungsstarter (Startmenü-Button), z. B. eigenes `icon`, `systemFavorites` (geordnet: Reihenfolge der Buttons). Verglichen wird wie bei icontasks/taskmanager nur mit Widgets desselben Typs, und nur die Gruppe `[General]` (die Gruppe `[Shortcuts]` mit dem globalen Alt+F1 bleibt unberührt). `favoritesPortedToKAstats` ist eine interne Migrationsmarke und wird weder verglichen noch geschrieben. Das Live-Umsortieren gilt weiter nur für die Taskleiste.
 
 Was nicht gemacht wird:
 - Fehlende Widgets werden nicht hinzugefügt.

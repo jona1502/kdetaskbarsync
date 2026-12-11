@@ -2,6 +2,13 @@
 
 Alle wichtigen Änderungen an diesem Projekt. Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/).
 
+## [Unreleased]
+
+### Hinzugefügt
+
+- Sync des Anwendungsstarters (Kickoff, Kicker, Kickerdash) zwischen allen Panels, z. B. des eigenen Icons. Nur die Gruppe `[General]` wird angeglichen, das globale Tastenkürzel (`[Shortcuts]`) bleibt unberührt. Die interne Migrationsmarke `favoritesPortedToKAstats` wird ignoriert.
+- Neue Spalte „Starter“ in der Status-Tabelle (Fenster und `--status`).
+
 ## [0.1.0] – 2026-12-11
 
 ### Hinzugefügt
