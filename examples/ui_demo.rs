@@ -9,6 +9,8 @@
 
 #![allow(dead_code)]
 
+#[path = "../src/icons.rs"]
+mod icons;
 #[path = "../src/tray.rs"]
 mod tray;
 #[path = "../src/ui.rs"]

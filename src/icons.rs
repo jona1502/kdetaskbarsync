@@ -24,9 +24,8 @@ const STATUS_DIR: &str = "hicolor/scalable/status";
 /// Writes the tray icons below `$XDG_RUNTIME_DIR/kdetaskbarsync/icons` (or the
 /// cache dir when there is no runtime dir) and returns that theme root.
 pub fn install() -> io::Result<PathBuf> {
-    let base = base_dir().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "no runtime or cache directory")
-    })?;
+    let base = base_dir()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no runtime or cache directory"))?;
     let root = base.join("kdetaskbarsync").join("icons");
     install_into(&root)?;
     Ok(root)
@@ -82,7 +81,10 @@ mod tests {
         let root = temp_dir("icons-write");
         install_into(&root).unwrap();
         let dir = root.join(STATUS_DIR);
-        assert_eq!(fs::read(dir.join("kdetaskbarsync-symbolic.svg")).unwrap(), ACTIVE_SVG);
+        assert_eq!(
+            fs::read(dir.join("kdetaskbarsync-symbolic.svg")).unwrap(),
+            ACTIVE_SVG
+        );
         assert_eq!(
             fs::read(dir.join("kdetaskbarsync-paused-symbolic.svg")).unwrap(),
             PAUSED_SVG
