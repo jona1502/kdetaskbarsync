@@ -4,17 +4,12 @@
 //! * `--sync`: sync once, print the table and exit (same exit codes).
 //! * no arguments: headless daemon (file watcher + app worker) that logs to stderr.
 
-// Stubs are not wired up yet; remove once main uses them (Phase 1/3).
-// `state` gets wired in once the tray menu toggles auto-sync.
-#[allow(dead_code)]
 mod app;
+// Not wired up yet: the "start with Plasma" switch comes with the UI (Phase 3).
 #[allow(dead_code)]
 mod autostart;
-#[allow(dead_code)]
 mod plasma;
-#[allow(dead_code)]
 mod state;
-#[allow(dead_code)]
 mod watcher;
 // UI layer: not wired up yet, see examples/ui_demo.rs for a standalone demo.
 #[allow(dead_code)]

@@ -20,8 +20,11 @@ pub enum Msg {
     /// The Plasma config file changed (sent by the watcher).
     ConfigChanged,
     /// "Sync now": syncs even if auto-sync is off.
+    // Only sent by the UI/tray, which is not part of the headless build yet.
+    #[allow(dead_code)]
     SyncNow,
     /// Turn auto-sync on or off (persisted).
+    #[allow(dead_code)]
     SetAutoSync(bool),
     /// Stop the worker.
     Shutdown,
