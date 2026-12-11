@@ -47,6 +47,8 @@ makepkg -si
 
 Autostart schaltest du im Fenster mit „Mit Plasma starten“ ein.
 
+Das Icon (Sync-Ring um eine kleine Taskleiste) liegt unter `assets/icons/`. Das Paket installiert es nach `/usr/share/icons/hicolor/scalable/`. Das Tray-Icon (aktiv und pausiert mit orangem Pause-Badge) bringt die Binary selbst mit und legt es beim Start in `$XDG_RUNTIME_DIR/kdetaskbarsync/icons` ab, es funktioniert also auch ohne Paketinstallation.
+
 ## Funktionsweise
 
 Die App liest und schreibt die Panel-Einstellungen über die Plasma-Scripting-API (D-Bus `org.kde.PlasmaShell.evaluateScript`). Mit inotify auf der `plasma-org.kde.plasma.desktop-appletsrc` erkennt sie Änderungen am Master und synct automatisch. Details und Messungen: [docs/phase0-findings.md](docs/phase0-findings.md).

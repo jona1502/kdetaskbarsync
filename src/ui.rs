@@ -80,6 +80,11 @@ impl Ui {
     {
         let window = generated::MainWindow::new()?;
 
+        // Wayland app_id: lets the compositor match the window to
+        // `kdetaskbarsync.desktop` (icon, grouping). Needs the backend context that
+        // creating the window just initialised, and must precede the first `show`.
+        slint::set_xdg_app_id("kdetaskbarsync")?;
+
         // Closing the window only hides it; the app lives on in the tray.
         window
             .window()

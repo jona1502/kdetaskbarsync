@@ -8,6 +8,7 @@
 mod app;
 mod autostart;
 mod fsutil;
+mod icons;
 mod instance;
 mod plasma;
 mod snapshot;

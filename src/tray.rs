@@ -9,15 +9,21 @@ use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{CheckmarkItem, StandardItem};
 use ksni::{MenuItem, Status, ToolTip, Tray};
 
+use crate::icons::{self, ICON_ACTIVE, ICON_PAUSED};
 use crate::ui::UiCommand;
 
-/// Theme icon while auto-sync is on.
-const ICON_ACTIVE: &str = "emblem-synchronizing";
-/// Theme icon while auto-sync is off. A different icon instead of
-/// `Status::Passive`: Passive makes Plasma hide the item in the overflow
-/// popup, which would make the app hard to reach.
-const ICON_PAUSED: &str = "media-playback-paused";
 const TITLE: &str = "KDE Taskbar Sync";
+
+/// Theme root with the bundled icons; empty (theme icons only) if it cannot be written.
+fn theme_path() -> String {
+    match icons::install() {
+        Ok(root) => root.to_string_lossy().into_owned(),
+        Err(e) => {
+            eprintln!("kdetaskbarsync: cannot install the tray icons: {e}");
+            String::new()
+        }
+    }
+}
 
 type Notify = Box<dyn Fn(UiCommand) + Send>;
 
@@ -25,6 +31,8 @@ struct SyncTray {
     auto_sync: bool,
     status: String,
     notify: Notify,
+    /// Extra icon theme root with the bundled icons (see [`crate::icons`]).
+    icon_theme_path: String,
 }
 
 impl SyncTray {
@@ -53,6 +61,10 @@ impl Tray for SyncTray {
             ICON_PAUSED
         }
         .into()
+    }
+
+    fn icon_theme_path(&self) -> String {
+        self.icon_theme_path.clone()
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -128,6 +140,7 @@ impl TrayHandle {
             notify: Box::new(move |command| {
                 let _ = commands.send(command.into());
             }),
+            icon_theme_path: theme_path(),
         };
         let handle = tray.spawn()?;
         Ok(Self { handle })
@@ -158,6 +171,7 @@ mod tests {
             notify: Box::new(move |command| {
                 let _ = tx.send(command);
             }),
+            icon_theme_path: String::new(),
         };
         (tray, rx)
     }
