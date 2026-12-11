@@ -38,6 +38,7 @@ impl Autostart {
         Ok(Self::at(base.join("autostart").join(FILE_NAME)))
     }
 
+    #[cfg(test)]
     pub fn path(&self) -> &Path {
         &self.path
     }
