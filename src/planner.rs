@@ -234,7 +234,8 @@ fn needs_write(want: &Canon, p: &Part<'_>) -> bool {
     })
 }
 
-fn display_name(widget_type: &str) -> &str {
+/// German name of a widget type for hints and errors.
+pub fn display_name(widget_type: &str) -> &str {
     match widget_type {
         "org.kde.plasma.icontasks" | "org.kde.plasma.taskmanager" => "Taskleiste",
         "org.kde.plasma.systemtray" => "Systemtray",

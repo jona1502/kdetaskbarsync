@@ -5,7 +5,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use crate::app::AppEvent;
+use crate::app::{AppEvent, FLIP_FLOP_PREFIX};
 use crate::plasma::{Report, Status, WidgetResult};
 use crate::state::SourceMode;
 use crate::ui::{CellState, RowView, ViewState};
@@ -66,7 +66,9 @@ pub fn relative_time(ago: Duration) -> String {
 /// True for the errors that mean "the sync did not work" (as opposed to a lost connection):
 /// they stay visible while differences remain.
 fn is_sync_failure(text: &str) -> bool {
-    text.starts_with("sync: ") || text.starts_with("automatic sync")
+    text.starts_with("sync: ")
+        || text.starts_with("automatic sync")
+        || text.starts_with(FLIP_FLOP_PREFIX)
 }
 
 fn describe_error(text: &str) -> String {
@@ -123,6 +125,10 @@ impl ViewModel {
             AppEvent::Error(text) => self.error = Some(text),
             AppEvent::AutoSync(on) => self.auto_sync = on,
             AppEvent::SourceMode(mode) => self.source_mode = mode,
+            AppEvent::Notice(notice) => self.set_notice(notice),
+            AppEvent::LastSource(source) => self.set_last_source(
+                source.map(|(panel, screen)| (panel.to_string(), screen.to_string())),
+            ),
         }
     }
 
@@ -134,14 +140,12 @@ impl ViewModel {
         self.source_mode
     }
 
-    /// Sets the monitor the last change came from. Fed by a future `AppEvent`.
-    #[allow(dead_code)]
+    /// Sets the monitor the last change came from.
     pub fn set_last_source(&mut self, source: Option<(String, String)>) {
         self.last_source = source;
     }
 
-    /// Sets or clears the hint line. Fed by a future `AppEvent`.
-    #[allow(dead_code)]
+    /// Sets or clears the hint line.
     pub fn set_notice(&mut self, notice: Option<String>) {
         self.notice = notice;
     }
@@ -465,6 +469,36 @@ mod tests {
         model.set_autostart(false, None);
         model.set_notice(None);
         assert_eq!(model.view(SystemTime::now()).message, None);
+    }
+
+    #[test]
+    fn notice_and_last_source_events_feed_the_view() {
+        let mut model = model_with(status(LIVE));
+        model.apply(AppEvent::LastSource(Some((104, 1))));
+        model.apply(AppEvent::Notice(Some("Konflikt bei Taskleiste".into())));
+        let view = model.view(SystemTime::now());
+        assert_eq!(
+            view.master_label,
+            "Letzte Änderung von: Panel 104 · Screen 1"
+        );
+        assert_eq!(view.message.as_deref(), Some("Konflikt bei Taskleiste"));
+        model.apply(AppEvent::LastSource(None));
+        model.apply(AppEvent::Notice(None));
+        let view = model.view(SystemTime::now());
+        assert_eq!(view.master_label, "Quelle: jeder Monitor");
+        assert_eq!(view.message, None);
+    }
+
+    #[test]
+    fn flip_flop_error_stays_while_something_differs() {
+        let mut model = model_with(status(LIVE));
+        model.apply(AppEvent::Error(format!(
+            "{FLIP_FLOP_PREFIX} zwischen Panel 1 und 2"
+        )));
+        model.apply(status(MIXED));
+        assert!(model.tooltip().starts_with("Fehler: Sync schwingt"));
+        model.apply(status(LIVE));
+        assert_eq!(model.tooltip(), "Alles synchron");
     }
 
     #[test]

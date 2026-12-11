@@ -216,7 +216,7 @@ pub fn run() -> u8 {
             });
         }
     };
-    let worker = match app::spawn(state, observer) {
+    let worker = match app::spawn(state, false, observer) {
         Ok(worker) => worker,
         Err(e) => {
             eprintln!("kdetaskbarsync: could not start the worker thread: {e}");

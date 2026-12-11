@@ -1,20 +1,18 @@
 //! Entry point: command line front end for the sync core.
 //!
 //! * no arguments: the tray app (tray icon, window, auto-sync).
-//! * `--headless`: the same sync core without any UI, logging to stderr.
-//! * `--status`: print a table of all panels and exit (0 in sync, 1 differs, 2 error).
-//! * `--sync`: sync once, print the table and exit (same exit codes).
+//! * `--headless`: the same sync core without any UI, logging to stderr, including the timing
+//!   of every check (`trace:` lines).
+//! * `--status`: print a table of all panels and exit (0 in sync, 1 differs, 2 error). Read-only:
+//!   it never writes to Plasma or to the snapshot.
+//! * `--sync`: run one check through the planner, print the table and exit (same exit codes).
 
 mod app;
 mod autostart;
-#[cfg_attr(not(test), allow(dead_code))]
-// canon/fp are for the planner (next step) and the parity tests
 mod config;
 mod fsutil;
 mod icons;
 mod instance;
-#[cfg_attr(not(test), allow(dead_code))]
-// pure planner, wired into the sync loop in a later step
 mod planner;
 mod plasma;
 mod snapshot;
@@ -30,7 +28,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use app::AppEvent;
-use plasma::{Plasma, PlasmaApi, Report, Status, WidgetResult};
+use plasma::{Plasma, Report, Status, WidgetResult};
+use snapshot::Snapshot;
 use state::State;
 use watcher::ConfigWatcher;
 
@@ -38,17 +37,19 @@ const EXIT_IN_SYNC: u8 = 0;
 const EXIT_DIFFERS: u8 = 1;
 const EXIT_ERROR: u8 = 2;
 
-/// plasmashell writes the config in bursts; wait this long after the last change.
-const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
+/// plasmashell writes the config in bursts; wait this long after the last change. Short on
+/// purpose: the worker's fingerprint gate makes a spurious event cheap, and the delay counts
+/// towards the time until a change shows up on the other panels.
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(110);
 
 const HELP: &str = "\
 kdetaskbarsync - keeps the taskbar and system tray of all Plasma panels in sync with the panel on screen 0
 
 USAGE:
     kdetaskbarsync             start the tray app (tray icon, window, auto-sync)
-    kdetaskbarsync --headless  run without any UI, logging to stderr (stop it with SIGTERM/kill)
-    kdetaskbarsync --status    print the sync status of all panels and exit
-    kdetaskbarsync --sync      sync once, print the status and exit
+    kdetaskbarsync --headless  run without any UI, logging events and timings to stderr (stop it with SIGTERM/kill)
+    kdetaskbarsync --status    print the sync status of all panels and exit (read-only)
+    kdetaskbarsync --sync      run one sync check, print the status and exit
     kdetaskbarsync --help      show this help
     kdetaskbarsync --version   show the version
 
@@ -163,7 +164,8 @@ fn exit_code_for(report: &Report) -> u8 {
 }
 
 fn run_status() -> u8 {
-    let result = Plasma::connect().and_then(|plasma| plasma.status());
+    let (snapshot, _) = Snapshot::load();
+    let result = Plasma::connect().and_then(|plasma| app::status_once(&plasma, &snapshot));
     match result {
         Ok(report) => {
             print!("{}", render_table(&report));
@@ -177,16 +179,19 @@ fn run_status() -> u8 {
 }
 
 fn run_sync() -> u8 {
-    let result = Plasma::connect().and_then(|plasma| app::sync_once(&plasma));
-    match result {
-        Ok(report) => {
+    let outcome = app::sync_once();
+    for error in &outcome.errors {
+        eprintln!("kdetaskbarsync: {error}");
+    }
+    if let Some(notice) = &outcome.notice {
+        eprintln!("kdetaskbarsync: {notice}");
+    }
+    match outcome.report {
+        Some(report) => {
             print!("{}", render_table(&report));
             exit_code_for(&report)
         }
-        Err(e) => {
-            eprintln!("kdetaskbarsync: {e}");
-            EXIT_ERROR
-        }
+        None => EXIT_ERROR,
     }
 }
 
@@ -212,6 +217,12 @@ fn describe(event: &AppEvent) -> String {
         AppEvent::Error(text) => format!("error: {text}"),
         AppEvent::AutoSync(on) => format!("auto-sync: {}", if *on { "on" } else { "off" }),
         AppEvent::SourceMode(mode) => format!("source mode: {mode:?}"),
+        AppEvent::Notice(Some(text)) => format!("notice: {text}"),
+        AppEvent::Notice(None) => "notice cleared".to_string(),
+        AppEvent::LastSource(Some((panel, screen))) => {
+            format!("last source: panel {panel} (screen {screen})")
+        }
+        AppEvent::LastSource(None) => "last source unknown".to_string(),
     }
 }
 
@@ -222,7 +233,7 @@ fn describe(event: &AppEvent) -> String {
 /// atomically, so being killed at any point is safe.
 fn run_headless() -> u8 {
     let (event_tx, event_rx) = mpsc::channel();
-    let worker = match app::spawn(State::load(), move |event| {
+    let worker = match app::spawn(State::load(), true, move |event| {
         // The receiver only goes away when main exits.
         let _ = event_tx.send(event);
     }) {

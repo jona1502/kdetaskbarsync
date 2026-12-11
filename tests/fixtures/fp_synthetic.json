@@ -1,0 +1,42 @@
+{
+    "mode": "fp",
+    "plasma": "6.8.4",
+    "results": [
+        {
+            "panel": 10,
+            "screen": 0,
+            "type": "org.kde.plasma.icontasks",
+            "widget": 11,
+            "fp": "{\"launchers\":[\"applications:firefox.desktop\",\"preferred://filemanager\",\"applications:org.kde.konsole.desktop\",\"[a-uuid,b-uuid]\\napplications:kate.desktop\",\"applications:x.desktop?foo=1&bar=2\"],\"maxStripes\":[\"1\"]}"
+        },
+        {
+            "panel": 10,
+            "screen": 0,
+            "type": "org.kde.plasma.systemtray",
+            "widget": 12,
+            "fp": "{\"extraItems\":[\"org.kde.plasma.battery\",\"org.kde.plasma.networkmanagement\",\"org.kde.plasma.volume\"],\"hiddenItems\":[\"org.kde.plasma.clipboard\"],\"knownItems\":[\"org.kde.plasma.volume\"],\"scaleIconsToFit\":[\"true\"]}"
+        },
+        {
+            "panel": 20,
+            "screen": 1,
+            "type": "org.kde.plasma.icontasks",
+            "widget": 21,
+            "fp": "{\"launchers\":[\"applications:firefox.desktop\",\"preferred://filemanager\",\"applications:org.kde.konsole.desktop\",\"[a-uuid,b-uuid]\\napplications:kate.desktop\",\"applications:x.desktop?foo=1&bar=2\"],\"maxStripes\":[\"1\"]}"
+        },
+        {
+            "panel": 20,
+            "screen": 1,
+            "type": "org.kde.plasma.systemtray",
+            "widget": 22,
+            "fp": "{\"extraItems\":[\"org.kde.plasma.volume\"],\"hiddenItems\":[\"org.kde.plasma.clipboard\"],\"knownItems\":[\"org.kde.plasma.volume\"]}"
+        },
+        {
+            "panel": 30,
+            "screen": 2,
+            "type": "org.kde.plasma.icontasks",
+            "widget": 31,
+            "fp": "{\"launchers\":[\"applications:firefox.desktop\"],\"maxStripes\":[\"2\"]}"
+        }
+    ],
+    "errors": []
+}

@@ -147,6 +147,26 @@ after.panels[1].widgets[0].config = s.store[21];
 r = run(after, MODE("status") + "\n" + D).result;
 assert.strictEqual(find(r, 20, ICON).status, "in_sync");
 
+// fp mode: read-only, one {panel, screen, type, widget, fp} per participant widget, fp identical to the fp of a status result
+p = run(scenario(), MODE("fp"));
+assert.strictEqual(p.writes.length, 0, "fp mode writes nothing");
+assert.strictEqual(p.result.mode, "fp");
+assert.deepStrictEqual(p.result.errors, []);
+const statusAll = run(scenario(), MODE("status") + "\n" + D).result.results.filter(x => x.widget !== null);
+assert.strictEqual(p.result.results.length, statusAll.length, "one entry per widget; screen -1 panels are not participants");
+assert.strictEqual(p.result.results.length, 5);
+for (const x of statusAll) {
+    const f = p.result.results.find(y => y.widget === x.widget);
+    assert.ok(f, "widget " + x.widget);
+    assert.deepStrictEqual([f.panel, f.screen, f.type], [x.panel, x.screen, x.type]);
+    assert.strictEqual(f.fp, x.fp, "fp mode fp == status fp for widget " + x.widget);
+}
+const offscreen = scenario();
+offscreen.panels[3].widgets.push({ id: 41, type: ICON, config: { launchers: ["applications:x.desktop"] } });
+assert.ok(!run(offscreen, MODE("fp")).result.results.some(y => y.panel === 40), "a panel on screen -1 is skipped");
+assert.strictEqual(find(p.result, 20, ICON).fp, find(primary, 10, ICON).fp, "equivalent spelling has the same fp");
+assert.deepStrictEqual(Object.keys(p.result.results[0]).sort(), ["fp", "panel", "screen", "type", "widget"], "lean entries");
+
 // legacy callers: no DESIRED, no changes in behaviour
 r = run(scenario(), MODE("status")).result;
 assert.strictEqual(r.baseline, "master");
