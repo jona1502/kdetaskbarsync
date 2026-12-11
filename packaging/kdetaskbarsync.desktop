@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=KDE Taskbar Sync
+Comment=Hält Taskleiste und System-Tray auf allen Monitoren synchron
+Exec=kdetaskbarsync
+Icon=emblem-synchronizing
+Terminal=false
+Categories=Utility;
