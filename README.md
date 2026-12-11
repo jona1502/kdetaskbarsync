@@ -57,7 +57,7 @@ Die App liest und schreibt die Panel-Einstellungen über die Plasma-Scripting-AP
 
 - Einstellungen der Tray-Unter-Applets (Batterie usw.) werden nicht synchronisiert.
 - Fehlt ein Widget auf einem Panel, wird es nicht hinzugefügt.
-- Eine reine Umsortierung der Launcher braucht einen Zwei-Schritt-Schreibvorgang und wirkt erst nach ca. 10 s.
+- Eine reine Umsortierung der Launcher wird live angewendet (Liste leeren, neu schreiben, Filter umschalten). Dabei bleibt `showOnlyMinimized=false` explizit in der Config stehen, das gilt beim Vergleich als Standardwert.
 
 ## Entwicklung
 

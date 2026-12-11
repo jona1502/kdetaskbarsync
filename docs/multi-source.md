@@ -27,6 +27,7 @@ Bei jeder Änderung gilt: Panels, deren Config vom canonical abweicht **und** de
 ## Vergleichsform „canon“
 
 - leer == fehlt
+- bekannte Standardwerte der Taskleiste (`showOnlyMinimized=false`, `separateLaunchers=true`, `sortingStrategy=1`) == fehlt
 - Scalar == Liste mit einem Element
 - Set-Listen werden sortiert
 - Reihenfolge der Launcher zählt
@@ -72,9 +73,10 @@ Später optional: 3-Wege-Merge, Konflikt-Buttons, Backup.
 
 ## Umsortieren
 
-Austauschbare `ReorderStrategy`: Rust liefert eine Schrittliste, JS hat eine Strategietabelle.
-- Heute `two_step` als Fallback: Liste ohne die verschobenen Einträge schreiben, 10 s warten, volle Liste schreiben.
-- Eine Live-Strategie wird erforscht. Kandidaten: `sortingStrategy` umschalten, alternative URL-Form, schnelles Entfernen/Hinzufügen.
+Die **Live-Methode** ist die Standardstrategie und steckt in `sync.js` (`liveReorder`): Bei einer reinen Umsortierung von `launchers` wird die Liste geleert, in der neuen Reihenfolge wieder geschrieben und `showOnlyMinimized` einmal umgeschaltet und zurückgesetzt. Das wirkt in einem `evaluateScript`-Aufruf (ca. 50–130 ms) ohne Wartezeit und ohne eigenen Rust-Schritt. Ursache und Details: [phase0-findings.md](phase0-findings.md#reorder-quirk).
+- Der alte Zwei-Schritt (`prepare_reorder`, 10 s Pause) ist entfernt.
+- `sortingStrategy` umzuschalten würfelt die Leiste durcheinander und kommt nicht in Frage.
+- Folge: `showOnlyMinimized=false`, `separateLaunchers=true` und `sortingStrategy=1` stehen danach explizit in der Config. Sie gelten beim Vergleich als Standardwerte und damit als gleich einem fehlenden Key.
 
 ## UI
 

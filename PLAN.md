@@ -159,7 +159,7 @@ Design: [docs/multi-source.md](docs/multi-source.md)
 - [ ] Planner (rein, getestet)
 - [ ] Worker-Integration
 - [ ] Latenz: Debounce senken, Timing-Logs, ggf. Polling
-- [ ] Live-Reorder-Strategie
+- [x] Live-Reorder-Strategie
 - [ ] Quellmodus-UI (Schalter, „Quelle“, Konflikt-Hinweis)
 - [ ] Doku
 
@@ -172,7 +172,7 @@ Design: [docs/multi-source.md](docs/multi-source.md)
 ## Offene Punkte / Risiken
 
 - **Speicherverzögerung:** Gemessen: plasmashell ersetzt die appletsrc atomar ca. 20–30 ms nach `writeConfig`. inotify auf dem Verzeichnis (atomarer Austausch = neuer Inode) genügt, kein Polling nötig.
-- **Reorder-Quirk:** Eine reine Umsortierung der Launcher wirkt nicht live. Workaround: Liste ohne die verschobenen Einträge schreiben, ca. 10 s warten, volle Liste schreiben. `app.rs` setzt den Zwei-Schritt um: vor jedem Sync schreibt der Modus `prepare_reorder` in `sync.js` die Listen ohne die verschobenen Einträge (nur wenn eine reine Umsortierung vorliegt), dann wartet die App 10 s (durch „Beenden“ unterbrechbar) und schreibt die volle Liste.
+- **Reorder-Quirk:** Ein einfaches Schreiben einer umsortierten Launcher-Liste wirkt nicht live. `sync.js` wendet eine reine Umsortierung deshalb per Live-Methode an (Liste leeren, neu schreiben, `showOnlyMinimized` umschalten und zurücksetzen, ein Aufruf, ca. 50–130 ms). Der alte Zwei-Schritt mit 10 s Pause ist entfernt. Siehe [docs/phase0-findings.md](docs/phase0-findings.md).
 - **Fehlende Trays:** Die Trays auf Screen 1 und 2 sind während Phase 0 verschwunden (Ursache unbekannt). Der Tray-Schreibpfad ist ungetestet.
 - **Activities:** Launcher können an bestimmte Activities gebunden sein. Die Strings werden unverändert übernommen. Ist das so richtig?
 - **Ausschluss einzelner Keys:** Will man z. B. „nur Fenster dieses Bildschirms“ pro Monitor unterschiedlich haben? Vorerst nicht vorgesehen, später eventuell als Konfiguration.
