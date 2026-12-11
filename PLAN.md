@@ -144,7 +144,7 @@ Details: [docs/phase0-findings.md](docs/phase0-findings.md)
 ### Phase 3 – Autostart & Verteilung
 - [x] Schalter „Mit Plasma starten“
 - [x] Installation nach `~/.local/bin` (Anleitung im README)
-- [x] Optional: PKGBUILD fürs AUR (`packaging/arch/PKGBUILD`)
+- [x] Optional: PKGBUILD fürs AUR (`packaging/arch/kdetaskbarsync-git/PKGBUILD`)
 
 ### Phase 4 – Jeder Monitor als Quelle & Echtzeit-Umsortieren
 Design: [docs/multi-source.md](docs/multi-source.md)

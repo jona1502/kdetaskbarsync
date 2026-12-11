@@ -2,7 +2,7 @@
 pkgname=kdetaskbarsync-git
 pkgver=0.1.0
 pkgrel=1
-pkgdesc='Clones the KDE Plasma taskbar and system tray from the primary monitor to all other panels'
+pkgdesc='Keeps pinned apps, taskbar settings and the system tray in sync across all KDE Plasma panels'
 arch=('x86_64')
 url='https://github.com/jona1502/kdetaskbarsync'
 license=('MIT')
@@ -28,6 +28,7 @@ build() {
   cd kdetaskbarsync
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/build"
   cargo build --frozen --release
 }
 
