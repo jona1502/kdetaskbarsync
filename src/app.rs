@@ -59,21 +59,15 @@ pub enum AppEvent {
 pub struct Timing {
     /// Delays between connection/call retries; the last one repeats.
     pub backoff: Vec<Duration>,
-    /// Pause between the two writes of the reorder workaround (2 s proved unreliable).
-    pub reorder_wait: Duration,
 }
 
 impl Default for Timing {
     fn default() -> Self {
         Timing {
             backoff: [1, 2, 5, 10].map(Duration::from_secs).to_vec(),
-            reorder_wait: REORDER_WAIT,
         }
     }
 }
-
-/// Default pause of the reorder workaround, see [`Timing::reorder_wait`].
-pub const REORDER_WAIT: Duration = Duration::from_secs(10);
 
 /// Automatic syncs in a row that did not make the status clean before we stop trying.
 /// Protects against a write that never converges (every write triggers a new config event).
@@ -128,19 +122,10 @@ fn input_for(before: &Report) -> ScriptInput {
     }
 }
 
-/// One-shot sync for the command line: same two-step reorder workaround as the worker,
-/// but blocking. `on_pause` runs right before the pause so the caller can tell the user.
-/// Returns the status after syncing.
-pub fn sync_once<P: PlasmaApi>(
-    api: &P,
-    reorder_wait: Duration,
-    on_pause: impl FnOnce(),
-) -> Result<Report, PlasmaError> {
+/// One-shot sync for the command line (blocking). A pure reorder of the launchers is applied
+/// live by the script, so there is nothing to wait for. Returns the status after syncing.
+pub fn sync_once<P: PlasmaApi>(api: &P) -> Result<Report, PlasmaError> {
     let input = input_for(&api.status()?);
-    if api.prepare_reorder_with(&input)?.has_reorder_only() {
-        on_pause();
-        thread::sleep(reorder_wait);
-    }
     api.sync_with(&input)?;
     api.status()
 }
@@ -300,18 +285,10 @@ where
     /// Writes the master's values to the other panels and returns the status afterwards.
     /// `before` is the status the decision is based on: its master config is the desired state.
     ///
-    /// The taskmanager ignores a pure reorder of `launchers` (Phase 0), so first
-    /// `prepare_reorder` writes the lists without the moved entries; after a pause the normal
-    /// sync adds them back, which is applied live. We prepare *before* syncing because only
-    /// then the old order is still known. `Shutdown` interrupts the pause; other messages
-    /// are queued and handled afterwards (our own writes just yield "in sync" then).
+    /// A pure reorder of `launchers` is applied live by the script itself (remove all rows,
+    /// re-insert, flip a filter), so a single `sync` call is enough.
     fn sync_cycle(&mut self, before: &Report) -> Res<Report> {
         let input = input_for(before);
-        let prepared = self.call(|p| p.prepare_reorder_with(&input))?;
-        if prepared.has_reorder_only() {
-            let pause = self.timing.reorder_wait;
-            self.wait(pause)?;
-        }
         let done = self.call(|p| p.sync_with(&input))?;
         self.last_sync = Some(SystemTime::now());
         if let Some(first) = done.errors.first() {
@@ -422,7 +399,6 @@ mod tests {
     use std::rc::Rc;
 
     const LIVE: &str = include_str!("../tests/fixtures/status_live.json");
-    const MIXED: &str = include_str!("../tests/fixtures/sync_mixed.json");
     const LIVE_V2: &str = include_str!("../tests/fixtures/status_v2_live.json");
 
     fn parse(json: &str) -> Report {
@@ -439,13 +415,6 @@ mod tests {
         r
     }
 
-    /// What `prepare_reorder` returns when it wrote something (taken from the sync fixture).
-    fn touched_report() -> Report {
-        let r = parse(MIXED);
-        assert!(r.has_reorder_only());
-        r
-    }
-
     /// Fake plasmashell: `dirty` means panel 104 differs; `sync` cleans it.
     #[derive(Default)]
     struct Sim {
@@ -453,8 +422,6 @@ mod tests {
         /// Script mode and input of every call, in order.
         inputs: Vec<(Mode, ScriptInput)>,
         dirty: bool,
-        /// The difference is a pure reorder: `prepare_reorder` touches something.
-        reorder: bool,
         /// A sync that never fixes anything.
         stuck: bool,
         /// Status reports come from the v2 live fixture, i.e. they carry configs.
@@ -491,7 +458,6 @@ mod tests {
             match mode {
                 Mode::Status => self.status_impl(),
                 Mode::Sync => self.sync_impl(),
-                Mode::PrepareReorder => self.prepare_impl(),
             }
         }
     }
@@ -524,16 +490,6 @@ mod tests {
                 sim.dirty = false;
             }
             Ok(parse(LIVE))
-        }
-
-        fn prepare_impl(&self) -> Result<Report, PlasmaError> {
-            self.enter("prepare")?;
-            let sim = self.0.borrow();
-            Ok(if sim.dirty && sim.reorder {
-                touched_report()
-            } else {
-                parse(LIVE)
-            })
         }
     }
 
@@ -577,7 +533,6 @@ mod tests {
     fn fast() -> Timing {
         Timing {
             backoff: vec![Duration::from_millis(1), Duration::from_millis(2)],
-            reorder_wait: Duration::from_millis(5),
         }
     }
 
@@ -587,7 +542,7 @@ mod tests {
     }
 
     /// Like `run`, but `Shutdown` is sent only once `statuses` status events were emitted.
-    /// Needed when the worker waits (backoff, reorder pause): a queued `Shutdown` would
+    /// Needed when the worker waits (backoff): a queued `Shutdown` would
     /// end that wait right away.
     fn run_until(sim: &Fake, auto_sync: bool, msgs: &[Msg], statuses: usize) -> Outcome {
         run_full(sim, auto_sync, msgs, fast(), Some(statuses), |_| Ok(()))
@@ -665,7 +620,7 @@ mod tests {
     fn auto_sync_on_and_differs_syncs_at_start() {
         let sim = dirty_sim();
         let out = run(&sim, true, &[]);
-        assert_eq!(sim.0.borrow().log, ["status", "prepare", "sync", "status"]);
+        assert_eq!(sim.0.borrow().log, ["status", "sync", "status"]);
         assert_eq!(out.auto_sync_events(), [true]);
         let statuses = out.statuses();
         assert_eq!(statuses.len(), 1);
@@ -678,7 +633,6 @@ mod tests {
         let sim = dirty_sim();
         let out = run(&sim, false, &[Msg::ConfigChanged]);
         assert_eq!(sim.0.borrow().count("sync"), 0);
-        assert_eq!(sim.0.borrow().count("prepare"), 0);
         let statuses = out.statuses();
         assert_eq!(
             statuses.len(),
@@ -694,10 +648,7 @@ mod tests {
         let sim = Fake::default();
         sim.0.borrow_mut().dirty_at_status_call = Some(2);
         let out = run(&sim, true, &[Msg::ConfigChanged]);
-        assert_eq!(
-            sim.0.borrow().log,
-            ["status", "status", "prepare", "sync", "status"]
-        );
+        assert_eq!(sim.0.borrow().log, ["status", "status", "sync", "status"]);
         let statuses = out.statuses();
         assert_eq!(statuses.len(), 2);
         assert!(statuses.iter().all(|(r, _)| r.is_all_in_sync()));
@@ -715,7 +666,7 @@ mod tests {
     #[test]
     fn own_write_does_not_trigger_a_second_sync() {
         let sim = dirty_sim();
-        // the watcher reports our own write (twice, e.g. prepare + sync) after the sync
+        // the watcher reports our own write (twice) after the sync
         let out = run(&sim, true, &[Msg::ConfigChanged, Msg::ConfigChanged]);
         assert_eq!(sim.0.borrow().count("sync"), 1);
         assert!(out.statuses().iter().all(|(r, _)| r.is_all_in_sync()));
@@ -783,7 +734,6 @@ mod tests {
             .collect();
         let timing = Timing {
             backoff: vec![Duration::from_secs(30)],
-            reorder_wait: Duration::from_secs(30),
         };
         let started = Instant::now();
         let out = run_with(&sim, true, &[], timing);
@@ -855,56 +805,13 @@ mod tests {
     }
 
     #[test]
-    fn pure_reorder_is_prepared_then_synced_after_a_pause() {
+    fn pure_reorder_needs_no_pause_and_no_extra_step() {
         let sim = dirty_sim();
-        sim.0.borrow_mut().reorder = true;
         let started = Instant::now();
-        // a config event caused by the prepare write arrives during the pause
-        let out = run_full(
-            &sim,
-            true,
-            &[Msg::ConfigChanged],
-            Timing {
-                reorder_wait: Duration::from_millis(150),
-                ..fast()
-            },
-            Some(2),
-            |_| Ok(()),
-        );
-        assert!(started.elapsed() >= Duration::from_millis(150));
-        assert_eq!(
-            sim.0.borrow().log,
-            ["status", "prepare", "sync", "status", "status"],
-            "queued event is handled after the sync and finds nothing to do"
-        );
+        let out = run(&sim, true, &[]);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(sim.0.borrow().log, ["status", "sync", "status"]);
         assert!(out.statuses().iter().all(|(r, _)| r.is_all_in_sync()));
-    }
-
-    #[test]
-    fn no_pause_without_reorder() {
-        let sim = dirty_sim();
-        let timing = Timing {
-            reorder_wait: Duration::from_secs(30),
-            ..fast()
-        };
-        let started = Instant::now();
-        run_with(&sim, true, &[], timing);
-        assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    #[test]
-    fn shutdown_interrupts_the_reorder_pause() {
-        let sim = dirty_sim();
-        sim.0.borrow_mut().reorder = true;
-        let timing = Timing {
-            reorder_wait: Duration::from_secs(30),
-            ..fast()
-        };
-        let started = Instant::now();
-        let out = run_with(&sim, true, &[], timing);
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(sim.0.borrow().count("sync"), 0, "full list not written");
-        assert!(out.statuses().is_empty());
     }
 
     #[test]
@@ -930,7 +837,6 @@ mod tests {
     #[test]
     fn writes_get_the_master_config_as_desired_state() {
         let sim = dirty_sim();
-        sim.0.borrow_mut().reorder = true;
         sim.0.borrow_mut().v2 = true;
         let expected = parse(LIVE_V2).desired_from_master();
         assert_eq!(expected.len(), 2);
@@ -941,10 +847,9 @@ mod tests {
             .iter()
             .filter(|(mode, _)| *mode != Mode::Status)
             .collect();
-        assert_eq!(writes.len(), 2, "prepare and sync");
-        assert_eq!(writes[0].0, Mode::PrepareReorder);
-        assert_eq!(writes[1].0, Mode::Sync);
-        for (_, input) in writes {
+        assert_eq!(writes.len(), 1, "a single sync call");
+        for (mode, input) in writes {
+            assert_eq!(*mode, Mode::Sync);
             assert_eq!(input.desired.as_ref(), Some(&expected));
             assert!(input.expect.is_none() && input.targets.is_none());
         }
@@ -961,10 +866,7 @@ mod tests {
     fn sync_now_reads_the_status_first() {
         let sim = Fake::default();
         run(&sim, false, &[Msg::SyncNow]);
-        assert_eq!(
-            sim.0.borrow().log,
-            ["status", "status", "prepare", "sync", "status"]
-        );
+        assert_eq!(sim.0.borrow().log, ["status", "status", "sync", "status"]);
     }
 
     #[test]
@@ -977,26 +879,17 @@ mod tests {
         let t = Timing::default();
         let secs: Vec<u64> = t.backoff.iter().map(Duration::as_secs).collect();
         assert_eq!(secs, [1, 2, 5, 10]);
-        assert_eq!(t.reorder_wait, Duration::from_secs(10));
     }
 
     #[test]
-    fn sync_once_prepares_then_syncs_then_reports() {
+    fn sync_once_syncs_once_then_reports() {
         let sim = dirty_sim();
-        sim.0.borrow_mut().reorder = true;
-        let mut paused = false;
-        let report = sync_once(&sim, Duration::from_millis(1), || paused = true).expect("syncs");
-        assert!(paused);
+        let report = sync_once(&sim).expect("syncs");
         assert!(report.is_all_in_sync());
         assert_eq!(
             sim.0.borrow().log,
-            ["status", "prepare", "sync", "status"],
+            ["status", "sync", "status"],
             "the desired state comes from a status call first"
         );
-
-        let sim = dirty_sim();
-        let mut paused = false;
-        sync_once(&sim, Duration::from_secs(30), || paused = true).expect("syncs");
-        assert!(!paused, "no pause when nothing was reordered");
     }
 }

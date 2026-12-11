@@ -37,7 +37,25 @@ Zweimal `sync` hintereinander: der zweite Lauf macht 0 Änderungen. Das verhinde
 
 ## Reorder-Quirk
 
-Eine reine Umsortierung der Launcher ändert die Config, aber **nicht** die laufende Taskleiste. Workaround: Liste ohne die verschobenen Einträge schreiben, ca. 10 s warten (2 s sind unzuverlässig), dann die volle Liste schreiben. `sync.js` markiert solche Fälle über `reorderOnlyKeys`. Die Rust-Seite muss den Zwei-Schritt-Schreibvorgang umsetzen. `status` kann „Config == Master, Anzeige veraltet“ nicht erkennen.
+Eine reine Umsortierung der Launcher ändert die Config, aber **nicht** die laufende Taskleiste. `status` kann „Config == Master, Anzeige veraltet“ nicht erkennen.
+
+**Ursache:** Die Reihenfolge der Ansicht kommt aus der Manual-Sort-Map von `TasksModel`. `updateManualSortMap` sortiert nur beim Einfügen oder Entfernen von Launchern neu, Verschiebungen in der `launcherList` sind nicht daran gehängt. `forceResort()` ist aus dem Scripting nicht erreichbar.
+
+**Live-Methode** (auf Plasma 6.8.4 per Screenshot verifiziert, ein `evaluateScript`-Aufruf, ca. 50–130 ms):
+
+```js
+w.currentConfigGroup = ["General"];
+w.writeConfig("launchers", []);                 // entfernt alle Launcher-Zeilen (gleicher Event-Loop-Durchlauf, kein Frame dazwischen)
+w.writeConfig("launchers", desiredList.slice()); // fügt sie neu ein: updateManualSortMap sortiert nach der Launcher-Position
+w.writeConfig("showOnlyMinimized", true);        // Filterwechsel zwingt den Sort-Proxy, alle Zeilen neu zu platzieren
+w.writeConfig("showOnlyMinimized", false);
+```
+
+`sync.js` wendet das in `sync` für jedes Widget an, dessen `launchers` nur umsortiert sind (`reorderOnly`, beide Pfade). Dabei wird der Wert von `showOnlyMinimized` umgeschaltet und auf den vorherigen Wert zurückgesetzt. Alle anderen abweichenden Keys und alle Änderungen mit anderen Einträgen (Hinzufügen/Entfernen löst die Neusortierung selbst aus) werden normal geschrieben. `sortingStrategy` darf dafür **nie** umgeschaltet werden, das würfelt die Leiste durcheinander.
+
+**Nebenwirkung:** Der Filterwechsel schreibt `showOnlyMinimized=false` als expliziten Key. Dazu kommen explizit gespeicherte `separateLaunchers=true` (icontasks erzwingt es) und `sortingStrategy=1`. Diese Werte sind Standardwerte und gelten beim Vergleich als gleich einem fehlenden Key (`DEFAULTS` in `sync.js`, `KNOWN_DEFAULTS` in `config.rs`). Weicht ein Ziel mit einem anderen Wert ab, schreibt der Sync den Standardwert zurück.
+
+**Veraltet:** Der frühere Zwei-Schritt (Liste ohne die verschobenen Einträge schreiben, 10 s warten, volle Liste schreiben; Modus `prepare_reorder`) ist entfernt. Er war langsam und ließ bei laufenden Apps veraltete „?“-Einträge in der Leiste zurück.
 
 ## System-Tray
 

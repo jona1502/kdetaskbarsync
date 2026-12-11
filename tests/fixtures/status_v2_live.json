@@ -305,18 +305,9 @@
           "applications:discord.desktop",
           "applications:com.microsoft.VSCode.desktop",
           "applications:org.kde.plasma-systemmonitor.desktop"
-        ],
-        "separateLaunchers": [
-          "true"
-        ],
-        "showOnlyMinimized": [
-          "false"
-        ],
-        "sortingStrategy": [
-          "1"
         ]
       },
-      "fp": "{\"indicateAudioStreams\":[\"false\"],\"launchers\":[\"preferred://filemanager\",\"applications:org.kde.konsole.desktop\",\"preferred://browser\",\"applications:google-chrome.desktop\",\"applications:spotify-launcher.desktop\",\"applications:discord.desktop\",\"applications:com.microsoft.VSCode.desktop\",\"applications:org.kde.plasma-systemmonitor.desktop\"],\"separateLaunchers\":[\"true\"],\"showOnlyMinimized\":[\"false\"],\"sortingStrategy\":[\"1\"]}"
+      "fp": "{\"indicateAudioStreams\":[\"false\"],\"launchers\":[\"preferred://filemanager\",\"applications:org.kde.konsole.desktop\",\"preferred://browser\",\"applications:google-chrome.desktop\",\"applications:spotify-launcher.desktop\",\"applications:discord.desktop\",\"applications:com.microsoft.VSCode.desktop\",\"applications:org.kde.plasma-systemmonitor.desktop\"]}"
     },
     {
       "panel": 104,
@@ -391,12 +382,9 @@
           "applications:discord.desktop",
           "applications:com.microsoft.VSCode.desktop",
           "applications:org.kde.plasma-systemmonitor.desktop"
-        ],
-        "showOnlyMinimized": [
-          "false"
         ]
       },
-      "fp": "{\"indicateAudioStreams\":[\"false\"],\"launchers\":[\"preferred://filemanager\",\"applications:org.kde.konsole.desktop\",\"preferred://browser\",\"applications:google-chrome.desktop\",\"applications:spotify-launcher.desktop\",\"applications:discord.desktop\",\"applications:com.microsoft.VSCode.desktop\",\"applications:org.kde.plasma-systemmonitor.desktop\"],\"showOnlyMinimized\":[\"false\"]}"
+      "fp": "{\"indicateAudioStreams\":[\"false\"],\"launchers\":[\"preferred://filemanager\",\"applications:org.kde.konsole.desktop\",\"preferred://browser\",\"applications:google-chrome.desktop\",\"applications:spotify-launcher.desktop\",\"applications:discord.desktop\",\"applications:com.microsoft.VSCode.desktop\",\"applications:org.kde.plasma-systemmonitor.desktop\"]}"
     },
     {
       "panel": 79,

@@ -93,10 +93,6 @@ pub enum Mode {
     Status,
     /// Write differing values to the other panels.
     Sync,
-    /// First step of the reorder workaround: for lists that differ from the master only in
-    /// order, write the master list without the moved entries (see `sync.js`).
-    #[serde(rename = "prepare_reorder")]
-    PrepareReorder,
 }
 
 /// Outcome for one widget type on one panel.
@@ -122,7 +118,6 @@ impl Mode {
         match self {
             Self::Status => "status",
             Self::Sync => "sync",
-            Self::PrepareReorder => "prepare_reorder",
         }
     }
 }
@@ -206,7 +201,7 @@ pub struct WidgetResult {
     /// Re-read after writing: true if the widget now matches the master (sync mode only).
     #[serde(default)]
     pub verified_in_sync: Option<bool>,
-    /// Written keys whose lists differ only in order (taskmanager ignores those live).
+    /// Written keys whose lists differed only in order (applied live by the script).
     #[serde(default)]
     pub reorder_only_keys: Option<Vec<String>>,
     /// Keys that differ but cannot be written (master lacks a scalar the target has).
@@ -335,13 +330,6 @@ impl Report {
         self.results.iter().any(WidgetResult::needs_sync)
     }
 
-    /// True if any written key was only reordered (needs the later two-step workaround).
-    pub fn has_reorder_only(&self) -> bool {
-        self.results
-            .iter()
-            .any(|w| w.reorder_only_keys.as_ref().is_some_and(|k| !k.is_empty()))
-    }
-
     /// Results grouped per panel (in script order: master first, then by screen and id).
     pub fn panel_rows(&self) -> Vec<PanelRow<'_>> {
         let mut rows: Vec<PanelRow<'_>> = Vec::new();
@@ -386,12 +374,6 @@ pub trait PlasmaApi {
         self.run(Mode::Sync, input)
     }
 
-    /// Reorder workaround step 1. Widgets it touched have `reorder_only_keys` set
-    /// (see [`Report::has_reorder_only`]); the full list must be written (`sync`) later.
-    fn prepare_reorder_with(&self, input: &ScriptInput) -> Result<Report, PlasmaError> {
-        self.run(Mode::PrepareReorder, input)
-    }
-
     /// [`status_with`](Self::status_with) without input: legacy master baseline.
     fn status(&self) -> Result<Report, PlasmaError> {
         self.status_with(&ScriptInput::default())
@@ -401,12 +383,6 @@ pub trait PlasmaApi {
     #[allow(dead_code)] // convenience for callers that always sync against the legacy master
     fn sync(&self) -> Result<Report, PlasmaError> {
         self.sync_with(&ScriptInput::default())
-    }
-
-    /// [`prepare_reorder_with`](Self::prepare_reorder_with) without input.
-    #[allow(dead_code)] // convenience, see `sync`
-    fn prepare_reorder(&self) -> Result<Report, PlasmaError> {
-        self.prepare_reorder_with(&ScriptInput::default())
     }
 }
 
@@ -552,13 +528,6 @@ mod tests {
     }
 
     #[test]
-    fn prepare_reorder_mode_parses() {
-        let json = MINIMAL.replace("\"mode\":\"status\"", "\"mode\":\"prepare_reorder\"");
-        let r = Report::parse(&json).expect("parses");
-        assert_eq!(r.mode, Mode::PrepareReorder);
-    }
-
-    #[test]
     fn parses_live_status_output() {
         let r = Report::parse(LIVE).expect("live fixture parses");
         assert_eq!(r.mode, Mode::Status);
@@ -640,12 +609,10 @@ mod tests {
         let live = Report::parse(LIVE).expect("parses");
         assert!(live.is_all_in_sync());
         assert!(!live.needs_sync());
-        assert!(!live.has_reorder_only());
 
         let mixed = Report::parse(MIXED).expect("parses");
         assert!(!mixed.is_all_in_sync());
         assert!(mixed.needs_sync());
-        assert!(mixed.has_reorder_only());
     }
 
     #[test]
@@ -686,8 +653,6 @@ mod tests {
         let sync = build(Mode::Sync, &none);
         assert!(sync.starts_with("var MODE = \"sync\";\n"));
         assert!(sync[sync.find('\n').unwrap_or(0) + 1..] == *SYNC_JS);
-        let prep = build(Mode::PrepareReorder, &none);
-        assert!(prep.starts_with("var MODE = \"prepare_reorder\";\n"));
     }
 
     fn one_desired(value: &str) -> Desired {

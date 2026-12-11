@@ -5,13 +5,14 @@
 // Scenario: { "version": "6.8.4", "panels": [ { "id": 1, "screen": 0, "widgets": [ { "id": 2, "type": "...", "config": { "key": "string" | ["list"] } } ] } ] }
 // Prints the script's single JSON line; --dump also prints each widget's final config to stderr.
 // SYNC_JS=<file> runs another version of the script (e.g. `git show origin/main:src/sync.js`).
-// Also usable as a module: run(scenario, prelude) -> { result, store }  (see mock_selftest.js).
+// Also usable as a module: run(scenario, prelude) -> { result, store, writes }  (see mock_selftest.js).
 "use strict";
 const fs = require("fs"), path = require("path"), vm = require("vm");
 
 function run(scenario, prelude) {
     const src = fs.readFileSync(process.env.SYNC_JS || path.join(__dirname, "..", "src", "sync.js"), "utf8");
     const store = {};   // widget id -> { key: string | array }
+    const writes = [];  // every writeConfig call in order: { id, key, value }
     function mkWidget(wd) {
         store[wd.id] = JSON.parse(JSON.stringify(wd.config || {}));
         return {
@@ -23,7 +24,7 @@ function run(scenario, prelude) {
                 if (v === undefined) return def === undefined ? "" : def;
                 return Array.isArray(v) ? v.join(",") : v;
             },
-            writeConfig(k, v) { store[wd.id][k] = Array.isArray(v) ? v.slice() : v; },
+            writeConfig(k, v) { writes.push({ id: wd.id, key: k, value: Array.isArray(v) ? v.slice() : v }); store[wd.id][k] = Array.isArray(v) ? v.slice() : v; },
         };
     }
     const panelObjs = scenario.panels.map(pd => {
@@ -33,7 +34,7 @@ function run(scenario, prelude) {
     let out = null;
     const sandbox = { panels: () => panelObjs, applicationVersion: scenario.version || "mock", print: s => { out = s; } };
     vm.runInNewContext(prelude + "\n" + src, sandbox);
-    return { result: JSON.parse(out), raw: out, store: JSON.parse(JSON.stringify(store)) };   // cloned: arrays written by the script live in another realm
+    return { result: JSON.parse(out), raw: out, store: JSON.parse(JSON.stringify(store)), writes: JSON.parse(JSON.stringify(writes)) };   // cloned: arrays written by the script live in another realm
 }
 module.exports = { run };
 

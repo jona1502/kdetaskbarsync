@@ -11,6 +11,16 @@ use serde::{Deserialize, Serialize};
 /// Keys whose elements are launcher URLs; they are normalised for comparison (never for writing).
 const LAUNCHER_LISTS: [&str; 2] = ["launchers", "groupingLauncherUrlBlacklist"];
 
+/// Taskmanager scalars whose default equals "key missing" (same table as `DEFAULTS` in `sync.js`):
+/// a widget that stores the default explicitly compares equal to one that lacks the key. The
+/// live launcher reorder leaves `showOnlyMinimized=false` behind, and `icontasks` forces
+/// `separateLaunchers`. The keys only exist on the task managers, so no widget type is needed.
+const KNOWN_DEFAULTS: [(&str, &str); 3] = [
+    ("showOnlyMinimized", "false"),
+    ("separateLaunchers", "true"),
+    ("sortingStrategy", "1"),
+];
+
 /// A config value: a scalar string or a list of strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -31,7 +41,8 @@ pub struct Entry {
 
 impl Entry {
     /// Canonical value: scalars become zero or one element, set-lists are sorted and launcher
-    /// URLs normalised. An empty result means "empty or missing".
+    /// URLs normalised; a known default (see [`KNOWN_DEFAULTS`]) becomes empty. An empty result
+    /// means "empty, missing or default".
     fn canon_values(&self, key: &str) -> Vec<String> {
         let mut values = match &self.v {
             Value::List(items) => items.clone(),
@@ -45,6 +56,11 @@ impl Entry {
         }
         if self.list && self.set {
             values.sort();
+        }
+        if let [only] = values.as_slice()
+            && KNOWN_DEFAULTS.contains(&(key, only.as_str()))
+        {
+            values.clear();
         }
         values
     }
@@ -207,6 +223,30 @@ mod tests {
         assert_eq!(set.0["extraItems"], ["a", "b"]);
         let ordered = config(vec![("other", list(false, &["b", "a"]))]).canon();
         assert_eq!(ordered.0["other"], ["b", "a"]);
+    }
+
+    #[test]
+    fn known_defaults_equal_a_missing_key() {
+        let explicit = config(vec![
+            ("showOnlyMinimized", scalar("false")),
+            ("separateLaunchers", list(false, &["true"])),
+            ("sortingStrategy", scalar("1")),
+            ("other", scalar("1")),
+        ])
+        .canon();
+        let missing = config(vec![("other", scalar("1"))]).canon();
+        assert_eq!(explicit, missing);
+        assert_eq!(explicit.fp(), r#"{"other":["1"]}"#);
+        // only the default value counts, and only for the listed keys
+        let c = config(vec![
+            ("showOnlyMinimized", scalar("true")),
+            ("separateLaunchers", scalar("false")),
+            ("sortingStrategy", scalar("0")),
+            ("maxStripes", scalar("false")),
+        ])
+        .canon();
+        assert_eq!(c.0.len(), 4);
+        assert_ne!(c, Config::default().canon());
     }
 
     #[test]
