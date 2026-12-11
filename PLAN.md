@@ -123,9 +123,9 @@ ui/
 Details: [docs/phase0-findings.md](docs/phase0-findings.md)
 
 ### Phase 1 – Rust-Kern
-- [ ] `plasma.rs`: Skript über zbus ausführen, `status` und `sync`
-- [ ] `watcher.rs`: inotify + Debounce
-- [ ] Einfacher Start auf der Kommandozeile mit Logging
+- [x] `plasma.rs`: Skript über zbus ausführen, `status` und `sync`
+- [x] `watcher.rs`: inotify + Debounce
+- [x] Einfacher Start auf der Kommandozeile mit Logging
 
 ### Phase 2 – Tray & Fenster
 - [ ] `ksni`-Icon mit Menü
@@ -140,7 +140,7 @@ Details: [docs/phase0-findings.md](docs/phase0-findings.md)
 ## Offene Punkte / Risiken
 
 - **Speicherverzögerung:** Gemessen: plasmashell ersetzt die appletsrc atomar ca. 20–30 ms nach `writeConfig`. inotify auf dem Verzeichnis (atomarer Austausch = neuer Inode) genügt, kein Polling nötig.
-- **Reorder-Quirk:** Eine reine Umsortierung der Launcher wirkt nicht live. Workaround: Liste ohne die verschobenen Einträge schreiben, ca. 10 s warten, volle Liste schreiben. `sync.js` meldet das über `reorderOnlyKeys`, die Rust-Seite muss den Zwei-Schritt umsetzen.
+- **Reorder-Quirk:** Eine reine Umsortierung der Launcher wirkt nicht live. Workaround: Liste ohne die verschobenen Einträge schreiben, ca. 10 s warten, volle Liste schreiben. `app.rs` setzt den Zwei-Schritt um: vor jedem Sync schreibt der Modus `prepare_reorder` in `sync.js` die Listen ohne die verschobenen Einträge (nur wenn eine reine Umsortierung vorliegt), dann wartet die App 10 s (durch „Beenden“ unterbrechbar) und schreibt die volle Liste.
 - **Fehlende Trays:** Die Trays auf Screen 1 und 2 sind während Phase 0 verschwunden (Ursache unbekannt). Der Tray-Schreibpfad ist ungetestet.
 - **Activities:** Launcher können an bestimmte Activities gebunden sein. Die Strings werden unverändert übernommen. Ist das so richtig?
 - **Ausschluss einzelner Keys:** Will man z. B. „nur Fenster dieses Bildschirms“ pro Monitor unterschiedlich haben? Vorerst nicht vorgesehen, später eventuell als Konfiguration.
