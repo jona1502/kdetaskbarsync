@@ -12,10 +12,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{Config, Desired};
-use crate::planner::{self, Action, Input, Plan, Reason, SETTLE, Source, TypePlan};
+use crate::planner::{self, Action, Input, Plan, Reason, SETTLE, Source, TypePlan, display_name};
 use crate::plasma::{Plasma, PlasmaApi, PlasmaError, Report, ScriptInput, Status};
 use crate::snapshot::{LoadStatus, Snapshot};
 use crate::state::{SourceMode, State};
+use crate::view::FLIP_FLOP_PREFIX;
 use crate::watcher;
 
 /// Input of the worker.
@@ -92,6 +93,11 @@ const DUTY_FACTOR: u32 = 50;
 
 /// The duty-cap stretch never goes beyond this, so one slow call cannot stall polling for good.
 const MAX_STRETCH: Duration = Duration::from_secs(10);
+
+/// The source panel of a widget type changing this many times within [`FLIP_WINDOW`] means two
+/// panels keep undoing each other: auto-sync stops for that type.
+const FLIP_LIMIT: usize = 4;
+const FLIP_WINDOW: Duration = Duration::from_secs(30);
 
 /// Entries of `recently_written` older than this are dropped.
 const RECENT_KEEP: Duration = Duration::from_secs(60);
@@ -269,6 +275,11 @@ struct Worker<P, C> {
     last_seen: HashMap<u32, String>,
     /// How long the last fingerprint call took (for the duty cap).
     last_fp: Duration,
+    /// Per widget type: the panels that were the source of the latest syncs (consecutive
+    /// duplicates dropped) and when. See `flip_flopping`.
+    sources: HashMap<String, VecDeque<(Instant, u32)>>,
+    /// Widget types whose auto-sync stopped because the source kept alternating.
+    halted: HashSet<String>,
     emit: Box<dyn Fn(AppEvent)>,
     timing: Timing,
     /// Index into the backoff table; reset by every successful call.
@@ -306,6 +317,8 @@ where
             recently_written: HashMap::new(),
             last_seen: HashMap::new(),
             last_fp: Duration::ZERO,
+            sources: HashMap::new(),
+            halted: HashSet::new(),
             emit: Box::new(emit),
             timing,
             attempt: 0,
@@ -368,6 +381,8 @@ where
             }
             Msg::SyncNow => {
                 self.stuck_syncs = 0;
+                self.halted.clear();
+                self.sources.clear();
                 self.check(true)
             }
             Msg::SetAutoSync(on) => {
@@ -519,9 +534,18 @@ where
             self.emit_status(report);
             return Ok(Cycle::Done);
         }
-        let syncing: Vec<&TypePlan> = plan.types.iter().filter(|tp| writes(tp)).collect();
+        let mut syncing: Vec<&TypePlan> = Vec::new();
+        // types the planner wants to write but that are stopped; their plan is not committed
+        let mut stopped: HashSet<&str> = HashSet::new();
+        for tp in plan.types.iter().filter(|tp| writes(tp)) {
+            if self.halted.contains(&tp.widget_type) || self.flip_flopping(tp, now) {
+                stopped.insert(tp.widget_type.as_str());
+            } else {
+                syncing.push(tp);
+            }
+        }
         if syncing.is_empty() {
-            self.commit(&plan, &HashSet::new());
+            self.commit(&plan, &stopped);
             self.stuck_syncs = 0;
             let report = self.rebaselined(report)?;
             self.emit_status(report);
@@ -574,13 +598,7 @@ where
             synced.contains(w.widget_type.as_str()) && (w.needs_sync() || w.status == Status::Error)
         });
         if converged {
-            let skip: HashSet<&str> = plan
-                .types
-                .iter()
-                .filter(|tp| writes(tp) && !synced.contains(tp.widget_type.as_str()))
-                .map(|tp| tp.widget_type.as_str())
-                .collect();
-            self.commit(&plan, &skip);
+            self.commit(&plan, &stopped);
             self.stuck_syncs = 0;
         } else {
             self.stuck_syncs += 1;
@@ -591,6 +609,43 @@ where
         let after = self.rebaselined(after)?;
         self.emit_status(after);
         Ok(Cycle::Done)
+    }
+
+    /// Records the source of a planned user change and stops the type if it keeps alternating
+    /// between panels (two panels undoing each other, e.g. through a setting that one of them
+    /// rewrites). Returns true if the type is stopped now.
+    fn flip_flopping(&mut self, tp: &TypePlan, now: Instant) -> bool {
+        let (Action::Sync(sync), Reason::SingleSource | Reason::SameChange) =
+            (&tp.action, tp.reason)
+        else {
+            return false;
+        };
+        let Source::Panel(panel) = sync.source else {
+            return false;
+        };
+        let log = self.sources.entry(tp.widget_type.clone()).or_default();
+        while log
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > FLIP_WINDOW)
+        {
+            log.pop_front();
+        }
+        if log.back().map(|(_, p)| *p) != Some(panel) {
+            log.push_back((now, panel));
+        }
+        if log.len() < FLIP_LIMIT {
+            return false;
+        }
+        let panels: BTreeSet<u32> = log.iter().map(|(_, p)| *p).collect();
+        let list: Vec<String> = panels.iter().map(u32::to_string).collect();
+        let text = format!(
+            "{FLIP_FLOP_PREFIX} zwischen Panel {} ({}), Auto-Sync für diesen Typ gestoppt. \"Jetzt syncen\" setzt ihn fort.",
+            list.join(" und "),
+            display_name(&tp.widget_type),
+        );
+        self.halted.insert(tp.widget_type.clone());
+        self.report_error(text);
+        true
     }
 
     /// Stores a planned canonical config and member list in the snapshot (memory only).
@@ -2071,6 +2126,115 @@ mod tests {
         pin(&sim, 104, "applications:other.desktop");
         steps.tick();
         assert_eq!(sim.count("sync"), 1);
+    }
+
+    // ---- flip-flop guard ----
+
+    /// Alternates the pin between 104 (even `i`) and 179 (odd `i`) for `i` in `range`, each
+    /// time after the settle window.
+    fn alternate(sim: &Fake, steps: &mut Steps, range: std::ops::Range<usize>) {
+        for i in range {
+            let panel = if i % 2 == 0 { 104 } else { 179 };
+            steps.settle();
+            pin(sim, panel, &format!("applications:f{i}.desktop"));
+            steps.send(Msg::ConfigChanged);
+        }
+    }
+
+    #[test]
+    fn alternating_sources_stop_the_auto_sync_of_that_type() {
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(true));
+        alternate(&sim, &mut steps, 0..3);
+        assert_eq!(sim.count("sync"), 3, "three alternations are fine");
+        assert!(errors(&steps.events()).is_empty());
+        alternate(&sim, &mut steps, 3..4);
+        // the fourth change of the source is refused
+        assert_eq!(sim.count("sync"), 3, "the fourth is not applied");
+        let events = steps.events();
+        let errs = errors(&events);
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].starts_with(FLIP_FLOP_PREFIX), "{}", errs[0]);
+        assert!(
+            errs[0].contains("Taskleiste") && errs[0].contains("104") && errs[0].contains("179")
+        );
+        assert_ne!(sim.launchers(179), sim.launchers(104));
+        assert!(steps.rig.worker.halted.contains(TASKS));
+    }
+
+    #[test]
+    fn a_stopped_type_stays_stopped_until_sync_now() {
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(true));
+        alternate(&sim, &mut steps, 0..4);
+        let syncs = sim.count("sync");
+        pin(&sim, 79, "applications:later.desktop");
+        steps.send(Msg::ConfigChanged);
+        steps.tick();
+        assert_eq!(sim.count("sync"), syncs, "still stopped");
+        // other widget types are not affected
+        sim.edit(yw(79), |c| {
+            c.vals.insert(
+                "extraItems".into(),
+                entry(true, true, &["org.kde.plasma.a", "obs"]),
+            );
+        });
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("sync"), syncs + 1);
+        assert!(sim.is_uniform(TRAY));
+        assert!(!sim.is_uniform(TASKS));
+        // the stopped type's snapshot was not touched while it was stopped
+        assert_eq!(steps.canonical_launchers().len(), 3 + 3);
+        // "sync now" resets the guard and syncs again
+        steps.send(Msg::SyncNow);
+        assert_eq!(sim.count("sync"), syncs + 2);
+        assert!(sim.is_uniform(TASKS));
+        assert!(steps.rig.worker.halted.is_empty());
+    }
+
+    #[test]
+    fn the_same_panel_changing_again_and_again_is_no_flip_flop() {
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(true));
+        for i in 0..8 {
+            steps.settle();
+            pin(&sim, 104, &format!("applications:g{i}.desktop"));
+            steps.send(Msg::ConfigChanged);
+        }
+        assert_eq!(sim.count("sync"), 8);
+        assert!(errors(&steps.events()).is_empty());
+    }
+
+    #[test]
+    fn old_source_changes_expire_from_the_window() {
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(true));
+        let long_ago = Instant::now()
+            .checked_sub(FLIP_WINDOW * 2)
+            .expect("the clock has run long enough");
+        steps.rig.worker.sources.insert(
+            TASKS.to_string(),
+            VecDeque::from([(long_ago, 104), (long_ago, 179), (long_ago, 104)]),
+        );
+        steps.settle();
+        pin(&sim, 179, "applications:new.desktop");
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("sync"), 1);
+        assert!(errors(&steps.events()).is_empty());
+        assert_eq!(steps.rig.worker.sources[TASKS].len(), 1);
+    }
+
+    #[test]
+    fn echoes_and_recoveries_are_no_source_changes() {
+        // a pending snapshot is recovered from the canonical config: that is no user change
+        let sim = Fake::with_world(world());
+        let mut snapshot = agreed();
+        snapshot.set_pending(true);
+        pin(&sim, 104, "applications:half.desktop");
+        let mut opts = Opts::new(true);
+        opts.snapshot = snapshot;
+        let steps = Steps::started(sim.clone(), opts);
+        assert!(steps.rig.worker.sources.is_empty());
     }
 
     // ---- robustness ----
