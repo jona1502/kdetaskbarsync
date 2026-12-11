@@ -177,14 +177,7 @@ fn run_status() -> u8 {
 }
 
 fn run_sync() -> u8 {
-    let result = Plasma::connect().and_then(|plasma| {
-        app::sync_once(&plasma, app::REORDER_WAIT, || {
-            eprintln!(
-                "kdetaskbarsync: Reihenfolge wird in zwei Schritten angewendet, warte {} s ...",
-                app::REORDER_WAIT.as_secs()
-            );
-        })
-    });
+    let result = Plasma::connect().and_then(|plasma| app::sync_once(&plasma));
     match result {
         Ok(report) => {
             print!("{}", render_table(&report));
