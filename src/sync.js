@@ -1,12 +1,25 @@
-// kdetaskbarsync: status / sync of widget [General] config from the panel on screen 0 to all other panels.
-// Embedded via include_str! by the Rust app; the caller prepends exactly one line:  var MODE = "status";  or  "sync";  or  "prepare_reorder";
-// "prepare_reorder" (step 1 of the reorder workaround): for ordered lists that differ from master only in order, write master's
-// list minus the entries whose index differs (nothing else is touched); the caller waits, then runs "sync" to write the full list.
+// kdetaskbarsync: status / sync of widget [General] config between Plasma panels.
+// Embedded via include_str! by the Rust app; the caller prepends literal lines (all but MODE optional):
+//   var MODE = "status";  or  "sync";  or  "prepare_reorder";
+//   var DESIRED = { "<widget plugin id>": { keys: [..], vals: { k: { list, set, v } } }, ... };   what every participant must look like
+//   var EXPECT  = { "<widget id>": "<fp>" };   compare-and-swap: a widget whose current fp differs is not written, result has stale: true
+//   var TARGETS = [ <panel id>, ... ];         writes are restricted to these panels (others are only read)
+// Without DESIRED (legacy): the first screen-0 panel with a watched widget is the master; only panels on screens > 0 are compared/written.
+// With DESIRED: statuses are relative to DESIRED (types without an entry: "no_baseline"); every widget of those types on every panel with
+// screen >= 0 (including screen 0) is a participant and is written when its canonical form (see canonOf) differs.
+// "prepare_reorder" (step 1 of the reorder workaround): for ordered lists that differ only in order, write the baseline list minus the
+// entries whose index differs (nothing else is touched); the caller waits, then runs "sync" to write the full list.
 // Every widget result also carries "config" (typed [General] map), "canon" (canonical comparison form) and "fp" (fingerprint of canon).
 // Prints exactly one JSON object.  Wrapped in an IIFE so nothing leaks into plasmashell's global scope.
 (function () {
     var mode = (typeof MODE === "undefined") ? "status" : MODE;
     if (mode !== "status" && mode !== "sync" && mode !== "prepare_reorder") throw new Error("MODE must be 'status', 'sync' or 'prepare_reorder', got " + mode);
+    var desired = (typeof DESIRED === "undefined") ? null : DESIRED;
+    var expect = (typeof EXPECT === "undefined") ? null : EXPECT;
+    var targets = (typeof TARGETS === "undefined") ? null : TARGETS;
+    if (desired !== null && (typeof desired !== "object" || Array.isArray(desired))) throw new Error("DESIRED must be an object");
+    if (expect !== null && (typeof expect !== "object" || Array.isArray(expect))) throw new Error("EXPECT must be an object");
+    if (targets !== null && !Array.isArray(targets)) throw new Error("TARGETS must be an array");
     var WATCHED = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager", "org.kde.plasma.systemtray"];
     // Keys that are StringList in the applets' main.xml (cannot be read from disk here: schemas are compiled in).
     // Tray lists are sets (order irrelevant), launchers/blacklists keep their order.
@@ -131,33 +144,132 @@
         return out;
     }
 
-    var result = { mode: mode, plasma: applicationVersion, master: null, primary: null, results: [], skipped: [], errors: [] };
+    // Like diff(), but decides by canonical form: an equivalent spelling (see canonValue) is not a difference.
+    // Writes still carry the baseline's raw value. "cmpValue" is the baseline's canonical list, "old" the target's.
+    function diffCanon(m, t) {
+        var all = {}, i, out = [];
+        for (i = 0; i < m.keys.length; i++) all[m.keys[i]] = 1;
+        for (i = 0; i < t.keys.length; i++) all[t.keys[i]] = 1;
+        var names = Object.keys(all).sort();
+        for (i = 0; i < names.length; i++) {
+            var k = names[i], me = m.vals[k], te = t.vals[k];
+            var mc = me ? canonValue(k, me) : [], tc = te ? canonValue(k, te) : [];
+            if (JSON.stringify(mc) === JSON.stringify(tc)) continue;
+            if (me) {
+                var ro = me.list && !me.set && mc.length === tc.length && JSON.stringify(mc.slice().sort()) === JSON.stringify(tc.slice().sort());
+                out.push({ key: k, action: "write", list: me.list, value: me.list ? copyList(me.v) : String(me.v), reorderOnly: ro, old: tc, cmpValue: mc });
+            } else if (te.list) out.push({ key: k, action: "write", list: true, value: [] });   // baseline lacks the key, target has a list
+            else out.push({ key: k, action: "unresolved", list: false, value: "" });            // scalars cannot be deleted
+        }
+        return out;
+    }
+    function hasOwn(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+
+    var result = { mode: mode, plasma: applicationVersion, baseline: desired === null ? "master" : "desired", master: null, primary: null, results: [], skipped: [], errors: [] };
     var ps = panels();
     // plasmashell may answer before its panels exist: the caller treats this error as "not ready yet"
     if (ps.length === 0) throw new Error("no panels (plasmashell not ready)");
 
-    // master panel: screen 0 (prefer one that contains a watched widget)
+    // primary / master panel: screen 0 (prefer one that contains a watched widget)
     var masterPanel = null, cands = [];
     for (var pi = 0; pi < ps.length; pi++) if (ps[pi].screen === 0) cands.push(ps[pi]);
     function hasWatched(p) { var ws = p.widgets(); for (var i = 0; i < ws.length; i++) if (inArr(WATCHED, ws[i].type)) return true; return false; }
     for (var ci = 0; ci < cands.length && !masterPanel; ci++) if (hasWatched(cands[ci])) masterPanel = cands[ci];
     if (masterPanel) result.primary = { panel: masterPanel.id, screen: 0 };
     if (!masterPanel && cands.length) masterPanel = cands[0];   // legacy "master": falls back to a panel without watched widgets
-    // no panel on screen 0: primary and master stay null, nothing is compared or written
+    // no panel on screen 0: primary and master stay null, nothing is compared or written (legacy mode)
     if (masterPanel) result.master = { panel: masterPanel.id, screen: 0, candidates: cands.length };
 
-    // master widgets by type (first widget of each type)
-    var masters = {};
-    var mws = masterPanel ? masterPanel.widgets() : [];
-    for (var wi = 0; wi < mws.length; wi++) {
-        var mw = mws[wi];
-        if (inArr(WATCHED, mw.type) && !masters[mw.type]) masters[mw.type] = { id: mw.id, general: readGeneral(mw) };
+    // baselines: what widgets of a type are compared against
+    var baselines = {}, btypes = [], ti;
+    if (desired !== null) {
+        for (ti = 0; ti < WATCHED.length; ti++) {
+            var dt = WATCHED[ti], de = hasOwn(desired, dt) ? desired[dt] : null;
+            if (!de) continue;
+            if (!Array.isArray(de.keys) || !de.vals || typeof de.vals !== "object") throw new Error("DESIRED[" + dt + "] needs keys and vals");
+            baselines[dt] = de; btypes.push(dt);
+        }
+    } else {
+        // legacy: first widget of each type on the master panel; the master widgets are reported as "master"
+        var mws = masterPanel ? masterPanel.widgets() : [];
+        for (var wi = 0; wi < mws.length; wi++) {
+            var mw = mws[wi];
+            if (inArr(WATCHED, mw.type) && !baselines[mw.type]) {
+                baselines[mw.type] = readGeneral(mw); btypes.push(mw.type);
+                var mr = { panel: masterPanel.id, screen: 0, type: mw.type, widget: mw.id, status: "master", changedKeys: [] };
+                annotate(mr, baselines[mw.type]);
+                result.results.push(mr);
+            }
+        }
     }
-    var mtypes = Object.keys(masters);
-    for (var ti = 0; ti < mtypes.length; ti++) {
-        var mr = { panel: masterPanel.id, screen: 0, type: mtypes[ti], widget: masters[mtypes[ti]].id, status: "master", changedKeys: [] };
-        annotate(mr, masters[mtypes[ti]].general);
-        result.results.push(mr);
+    var differ = desired !== null ? diffCanon : diff;
+
+    // Compares one widget with its baseline and (in sync / prepare_reorder, if allowed) writes the differences.
+    function handleWidget(p, w, type, base, canWrite) {
+        var r = { panel: p.id, screen: p.screen, type: type, widget: w.id, status: "in_sync", changedKeys: [] };
+        try {
+            var t = readGeneral(w);
+            var d = differ(base, t), di;
+            var unresolved = [];
+            if (d.length) {
+                r.status = "differs";
+                r.diffKeys = [];
+                for (di = 0; di < d.length; di++) r.diffKeys.push(d[di].key);
+            }
+            var writes = false;   // would this run write anything to the widget?
+            for (di = 0; di < d.length; di++) if (d[di].action === "write" && (mode === "sync" || d[di].reorderOnly)) writes = true;
+            if (mode === "status") writes = false;
+            if (writes && !canWrite) { r.notTargeted = true; writes = false; }
+            if (writes && expect !== null && hasOwn(expect, String(w.id)) && expect[String(w.id)] !== fpOf(canonOf(t))) {
+                r.stale = true;   // changed since the caller looked: leave it alone, the caller re-reads and re-plans
+                writes = false;
+            }
+            if (writes && mode === "prepare_reorder") {
+                w.currentConfigGroup = ["General"];
+                for (di = 0; di < d.length; di++) {
+                    if (!d[di].reorderOnly) continue;
+                    var keep = [], ref = d[di].cmpValue || d[di].value;   // baseline entries that already sit at their baseline index
+                    for (var ki = 0; ki < d[di].value.length; ki++) if (d[di].old[ki] === ref[ki]) keep.push(d[di].value[ki]);
+                    w.writeConfig(d[di].key, keep);
+                    r.changedKeys.push(d[di].key);
+                    if (!r.reorderOnlyKeys) r.reorderOnlyKeys = [];
+                    r.reorderOnlyKeys.push(d[di].key);
+                }
+            }
+            if (mode === "sync" && d.length && canWrite && !r.stale) {
+                w.currentConfigGroup = ["General"];
+                for (di = 0; di < d.length; di++) {
+                    if (d[di].action === "unresolved") { unresolved.push(d[di].key); continue; }
+                    // lists are written as real JS arrays; scalars as strings
+                    w.writeConfig(d[di].key, d[di].list ? d[di].value.slice() : d[di].value);
+                    r.changedKeys.push(d[di].key);
+                    if (d[di].reorderOnly) { if (!r.reorderOnlyKeys) r.reorderOnlyKeys = []; r.reorderOnlyKeys.push(d[di].key); }
+                }
+                // verify
+                var after = differ(base, readGeneral(w));
+                r.verifiedInSync = true;
+                for (di = 0; di < after.length; di++) if (after[di].action === "write") r.verifiedInSync = false;
+            }
+            for (di = 0; di < d.length; di++) if (d[di].action === "unresolved" && unresolved.indexOf(d[di].key) < 0) unresolved.push(d[di].key);
+            if (unresolved.length) r.unresolvedKeys = unresolved;
+            w.currentConfigGroup = [];
+            annotate(r, r.changedKeys.length ? readGeneral(w) : t);   // state after this run's writes
+            w.currentConfigGroup = [];
+        } catch (e) {
+            r.status = "error"; r.error = String(e);
+            result.errors.push("panel " + p.id + " widget " + w.id + ": " + e);
+        }
+        return r;
+    }
+
+    // Reads a widget that has no baseline (desired mode) and reports its state.
+    function handleNoBaseline(p, w, type) {
+        var r = { panel: p.id, screen: p.screen, type: type, widget: w.id, status: "no_baseline", changedKeys: [] };
+        try { annotate(r, readGeneral(w)); w.currentConfigGroup = []; } catch (e) {
+            r.status = "error"; r.error = String(e);
+            result.errors.push("panel " + p.id + " widget " + w.id + ": " + e);
+        }
+        return r;
     }
 
     var sorted = [];
@@ -166,66 +278,21 @@
 
     for (pi = 0; pi < sorted.length; pi++) {
         var p = sorted[pi];
-        if (!masterPanel || p.id === masterPanel.id) continue;
+        if (desired === null && (!masterPanel || p.id === masterPanel.id)) continue;
         if (p.screen < 0) { result.skipped.push({ panel: p.id, screen: p.screen, reason: "screen -1 (not on a screen)" }); continue; }
-        if (p.screen === 0) { result.skipped.push({ panel: p.id, screen: 0, reason: "additional panel on master screen" }); continue; }
+        if (desired === null && p.screen === 0) { result.skipped.push({ panel: p.id, screen: 0, reason: "additional panel on master screen" }); continue; }
+        var canWrite = targets === null || inArr(targets, p.id);
         var ws = p.widgets();
-        for (ti = 0; ti < mtypes.length; ti++) {
-            var type = mtypes[ti], m = masters[type], found = 0;
+        var types = desired === null ? btypes : WATCHED;
+        for (ti = 0; ti < types.length; ti++) {
+            var type = types[ti], base = baselines[type] || null, found = 0;
             for (wi = 0; wi < ws.length; wi++) {
                 var w = ws[wi];
                 if (w.type !== type) continue;
                 found++;
-                var r = { panel: p.id, screen: p.screen, type: type, widget: w.id, status: "in_sync", changedKeys: [] };
-                try {
-                    var t = readGeneral(w);
-                    var d = diff(m.general, t);
-                    var unresolved = [];
-                    if (d.length) {
-                        r.status = "differs";
-                        r.diffKeys = [];
-                        for (var di = 0; di < d.length; di++) r.diffKeys.push(d[di].key);
-                    }
-                    if (mode === "prepare_reorder") {
-                        w.currentConfigGroup = ["General"];
-                        for (di = 0; di < d.length; di++) {
-                            if (!d[di].reorderOnly) continue;
-                            var keep = [];   // master entries that already sit at their master index
-                            for (var ki = 0; ki < d[di].value.length; ki++) if (d[di].old[ki] === d[di].value[ki]) keep.push(d[di].value[ki]);
-                            w.writeConfig(d[di].key, keep);
-                            r.changedKeys.push(d[di].key);
-                            if (!r.reorderOnlyKeys) r.reorderOnlyKeys = [];
-                            r.reorderOnlyKeys.push(d[di].key);
-                        }
-                    }
-                    if (mode === "sync" && d.length) {
-                        w.currentConfigGroup = ["General"];
-                        for (di = 0; di < d.length; di++) {
-                            if (d[di].action === "unresolved") { unresolved.push(d[di].key); continue; }
-                            // lists are written as real JS arrays; scalars as strings
-                            w.writeConfig(d[di].key, d[di].list ? d[di].value.slice() : d[di].value);
-                            r.changedKeys.push(d[di].key);
-                            if (d[di].reorderOnly) { if (!r.reorderOnlyKeys) r.reorderOnlyKeys = []; r.reorderOnlyKeys.push(d[di].key); }
-                        }
-                        // verify
-                        var after = diff(m.general, readGeneral(w));
-                        r.verifiedInSync = true;
-                        for (di = 0; di < after.length; di++) if (after[di].action === "write") r.verifiedInSync = false;
-                    }
-                    if (d.length) {
-                        for (di = 0; di < d.length; di++) if (d[di].action === "unresolved" && unresolved.indexOf(d[di].key) < 0) unresolved.push(d[di].key);
-                        if (unresolved.length) r.unresolvedKeys = unresolved;
-                    }
-                    w.currentConfigGroup = [];
-                    annotate(r, (mode === "status" || !d.length) ? t : readGeneral(w));   // state after this run's writes
-                    w.currentConfigGroup = [];
-                } catch (e) {
-                    r.status = "error"; r.error = String(e);
-                    result.errors.push("panel " + p.id + " widget " + w.id + ": " + e);
-                }
-                result.results.push(r);
+                result.results.push(base ? handleWidget(p, w, type, base, canWrite) : handleNoBaseline(p, w, type));
             }
-            if (!found) result.results.push({ panel: p.id, screen: p.screen, type: type, widget: null, status: "missing", changedKeys: [] });
+            if (!found && base) result.results.push({ panel: p.id, screen: p.screen, type: type, widget: null, status: "missing", changedKeys: [] });
         }
     }
     print(JSON.stringify(result));
