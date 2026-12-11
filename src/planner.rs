@@ -2,9 +2,6 @@
 //! which widgets must be written. No I/O; the caller reads the status, runs the plan through
 //! `sync.js` and commits the snapshot afterwards. See `docs/multi-source.md`.
 
-// Not covered by tests yet; remove once the logic is complete.
-#![cfg_attr(test, allow(dead_code))]
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
@@ -578,17 +575,788 @@ fn conflict_notice(widget_type: &str, conflicts: &[Conflict]) -> Option<String> 
 fn bootstrap(ctx: &Ctx<'_>, t: &str, parts: &[Part<'_>]) -> TypePlan {
     match ctx.preferred(parts) {
         Some(part) => from_panel(ctx, t, parts, part, Reason::Bootstrap),
-        None => unreachable_empty(t),
+        None => empty_plan(t),
     }
 }
 
 /// `parts` is never empty (a type only exists because it has a participant), but avoid a panic.
-fn unreachable_empty(t: &str) -> TypePlan {
+fn empty_plan(t: &str) -> TypePlan {
     TypePlan {
         widget_type: t.to_string(),
         action: Action::Nothing,
         new_snapshot: None,
         notice: None,
         reason: Reason::InSync,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TASKS: &str = "org.kde.plasma.icontasks";
+    const TRAY: &str = "org.kde.plasma.systemtray";
+
+    fn ord(items: &[&str]) -> Entry {
+        Entry {
+            list: true,
+            set: false,
+            v: Value::List(items.iter().map(|s| s.to_string()).collect()),
+        }
+    }
+
+    fn set(items: &[&str]) -> Entry {
+        Entry {
+            list: true,
+            set: true,
+            v: Value::List(items.iter().map(|s| s.to_string()).collect()),
+        }
+    }
+
+    fn sc(s: &str) -> Entry {
+        Entry {
+            list: false,
+            set: false,
+            v: Value::Scalar(s.to_string()),
+        }
+    }
+
+    fn cfg(entries: Vec<(&str, Entry)>) -> Config {
+        Config {
+            keys: entries.iter().map(|(k, _)| k.to_string()).collect(),
+            vals: entries
+                .into_iter()
+                .map(|(k, e)| (k.to_string(), e))
+                .collect(),
+        }
+    }
+
+    fn tasks(launchers: &[&str]) -> Config {
+        cfg(vec![
+            ("indicateAudioStreams", sc("false")),
+            ("launchers", ord(launchers)),
+        ])
+    }
+
+    fn tray(extra: &[&str]) -> Config {
+        cfg(vec![
+            ("extraItems", set(extra)),
+            ("hiddenItems", set(&["h"])),
+        ])
+    }
+
+    /// Widget ids: the task manager of panel `p` is `p + 1000`, its tray `p + 2000`.
+    fn tw(panel: u32) -> u32 {
+        panel + 1000
+    }
+    fn yw(panel: u32) -> u32 {
+        panel + 2000
+    }
+
+    const BASE_L: [&str; 3] = [
+        "applications:a.desktop",
+        "applications:b.desktop",
+        "applications:c.desktop",
+    ];
+    const BASE_T: [&str; 2] = ["org.kde.plasma.a", "org.kde.plasma.b"];
+
+    fn result(
+        panel: u32,
+        screen: i32,
+        ty: &str,
+        widget: Option<u32>,
+        c: Option<&Config>,
+    ) -> WidgetResult {
+        WidgetResult {
+            panel,
+            screen,
+            widget_type: ty.to_string(),
+            widget,
+            status: if c.is_some() {
+                Status::InSync
+            } else {
+                Status::Missing
+            },
+            changed_keys: vec![],
+            diff_keys: None,
+            verified_in_sync: None,
+            reorder_only_keys: None,
+            unresolved_keys: None,
+            error: None,
+            config: c.cloned(),
+            canon: c.map(Config::canon),
+            fp: c.map(|c| c.canon().fp()),
+            stale: false,
+            not_targeted: false,
+        }
+    }
+
+    /// One panel: (panel, screen, task manager config, tray config).
+    type PanelCfg = (u32, i32, Option<Config>, Option<Config>);
+
+    fn report(panels: &[PanelCfg]) -> Report {
+        let mut results = Vec::new();
+        for (panel, screen, t, y) in panels {
+            results.push(result(
+                *panel,
+                *screen,
+                TASKS,
+                t.as_ref().map(|_| tw(*panel)),
+                t.as_ref(),
+            ));
+            results.push(result(
+                *panel,
+                *screen,
+                TRAY,
+                y.as_ref().map(|_| yw(*panel)),
+                y.as_ref(),
+            ));
+        }
+        Report {
+            mode: crate::plasma::Mode::Status,
+            plasma: "6.8.4".into(),
+            master: None,
+            primary: Some(Primary {
+                panel: 179,
+                screen: 0,
+            }),
+            results,
+            skipped: vec![],
+            errors: vec![],
+        }
+    }
+
+    /// 179/104/79 on screens 0/1/2 with the given configs; all have a tray.
+    fn three(t179: &[&str], t104: &[&str], t79: &[&str]) -> Report {
+        report(&[
+            (179, 0, Some(tasks(t179)), Some(tray(&BASE_T))),
+            (104, 1, Some(tasks(t104)), Some(tray(&BASE_T))),
+            (79, 2, Some(tasks(t79)), Some(tray(&BASE_T))),
+        ])
+    }
+
+    struct Env {
+        report: Report,
+        snap: Snapshot,
+        mode: SourceMode,
+        recent: HashMap<u32, Instant>,
+        force: Option<u32>,
+        t0: Instant,
+        later: Duration,
+    }
+
+    impl Env {
+        fn new(report: Report) -> Env {
+            Env {
+                report,
+                snap: Snapshot::default(),
+                mode: SourceMode::Any,
+                recent: HashMap::new(),
+                force: None,
+                t0: Instant::now(),
+                later: Duration::from_secs(1),
+            }
+        }
+
+        /// Snapshot with the agreed configs, members are the given panels' widgets.
+        fn agreed(mut self, t: &[&str], y: &[&str], member_panels: &[u32]) -> Env {
+            let ids = |f: fn(u32) -> u32| member_panels.iter().map(|p| f(*p)).collect::<Vec<_>>();
+            let canon = |c: Config| serde_json::to_value(c).expect("serialises");
+            self.snap.set_type(TASKS, canon(tasks(t)), ids(tw));
+            self.snap.set_type(TRAY, canon(tray(y)), ids(yw));
+            self
+        }
+
+        fn run(&self) -> Plan {
+            decide(&Input {
+                report: &self.report,
+                snapshot: &self.snap,
+                mode: self.mode,
+                recently_written: &self.recent,
+                now: self.t0 + self.later,
+                settle: SETTLE,
+                force_source: self.force,
+            })
+        }
+    }
+
+    fn of<'a>(plan: &'a Plan, ty: &str) -> &'a TypePlan {
+        plan.types
+            .iter()
+            .find(|t| t.widget_type == ty)
+            .expect("type planned")
+    }
+
+    fn sync_of(tp: &TypePlan) -> &SyncAction {
+        match &tp.action {
+            Action::Sync(s) | Action::Bootstrap(s) => s,
+            Action::Nothing => panic!("expected a sync, got nothing ({:?})", tp.reason),
+        }
+    }
+
+    fn launchers(c: &Config) -> Vec<String> {
+        match &c.vals["launchers"].v {
+            Value::List(l) => l.clone(),
+            Value::Scalar(s) => vec![s.clone()],
+        }
+    }
+
+    fn with(base: &[&str], extra: &str) -> Vec<String> {
+        let mut v: Vec<String> = base.iter().map(|s| s.to_string()).collect();
+        v.push(extra.to_string());
+        v
+    }
+
+    fn strs(v: &[String]) -> Vec<&str> {
+        v.iter().map(String::as_str).collect()
+    }
+
+    const ALL: [u32; 3] = [179, 104, 79];
+
+    #[test]
+    fn all_agree_without_snapshot_adopts() {
+        let plan = Env::new(three(&BASE_L, &BASE_L, &BASE_L)).run();
+        assert!(!plan.pending_recovery);
+        assert_eq!(plan.types.len(), 2);
+        for ty in [TASKS, TRAY] {
+            let tp = of(&plan, ty);
+            assert_eq!(tp.action, Action::Nothing);
+            assert_eq!(tp.reason, Reason::Adopted);
+            let snap = tp.new_snapshot.as_ref().expect("adopted");
+            let f = if ty == TASKS { tw } else { yw };
+            assert_eq!(snap.members, vec![f(79), f(104), f(179)]);
+        }
+        assert_eq!(
+            of(&plan, TASKS)
+                .new_snapshot
+                .as_ref()
+                .map(|s| s.canonical.clone()),
+            Some(tasks(&BASE_L))
+        );
+    }
+
+    #[test]
+    fn all_disagree_without_snapshot_primary_wins() {
+        let plan = Env::new(three(
+            &BASE_L,
+            &["applications:x.desktop"],
+            &["applications:y.desktop"],
+        ))
+        .run();
+        let tp = of(&plan, TASKS);
+        assert_eq!(tp.reason, Reason::Bootstrap);
+        let Action::Bootstrap(s) = &tp.action else {
+            panic!("expected bootstrap, got {:?}", tp.action);
+        };
+        assert_eq!(s.source, Source::Panel(179));
+        assert_eq!(s.desired, tasks(&BASE_L));
+        assert_eq!(s.targets, vec![tw(104), tw(79)]);
+        assert_eq!(s.target_panels, vec![104, 79]);
+        let want: Vec<u32> = vec![tw(79), tw(104), tw(179)];
+        assert_eq!(s.expect.keys().copied().collect::<Vec<_>>(), want);
+        assert_eq!(s.expect[&tw(179)], tasks(&BASE_L).canon().fp());
+        // the tray agrees everywhere
+        assert_eq!(of(&plan, TRAY).action, Action::Nothing);
+        assert!(tp.new_snapshot.is_some());
+        assert_eq!(tp.notice, None);
+    }
+
+    #[test]
+    fn bootstrap_falls_back_to_lowest_screen_without_primary_widget() {
+        let r = report(&[
+            (179, 0, Some(tasks(&BASE_L)), None),
+            (104, 1, None, Some(tray(&["x"]))),
+            (79, 2, None, Some(tray(&["y"]))),
+        ]);
+        let plan = Env::new(r).run();
+        let s = sync_of(of(&plan, TRAY));
+        assert_eq!(s.source, Source::Panel(104));
+        assert_eq!(s.targets, vec![yw(79)]);
+    }
+
+    #[test]
+    fn bootstrap_when_no_widget_is_a_member() {
+        // snapshot knows only a widget that is gone now
+        let plan = Env::new(three(&BASE_L, &["applications:x.desktop"], &BASE_L))
+            .agreed(&BASE_L, &BASE_T, &[])
+            .run();
+        let tp = of(&plan, TASKS);
+        assert_eq!(tp.reason, Reason::Bootstrap);
+        assert_eq!(sync_of(tp).source, Source::Panel(179));
+    }
+
+    #[test]
+    fn corrupt_snapshot_value_means_bootstrap() {
+        let mut env = Env::new(three(&BASE_L, &BASE_L, &BASE_L));
+        env.snap
+            .set_type(TASKS, serde_json::json!("junk"), vec![tw(179)]);
+        let plan = env.run();
+        assert_eq!(of(&plan, TASKS).reason, Reason::Adopted);
+    }
+
+    #[test]
+    fn change_on_secondary_is_the_source() {
+        let new = with(&BASE_L, "applications:d.desktop");
+        let new: Vec<&str> = strs(&new);
+        let plan = Env::new(three(&BASE_L, &new, &BASE_L))
+            .agreed(&BASE_L, &BASE_T, &ALL)
+            .run();
+        let tp = of(&plan, TASKS);
+        assert_eq!(tp.reason, Reason::SingleSource);
+        let s = sync_of(tp);
+        assert_eq!(s.source, Source::Panel(104));
+        assert_eq!(s.desired, tasks(&new));
+        assert_eq!(s.targets, vec![tw(179), tw(79)]);
+        assert_eq!(s.target_panels, vec![179, 79]);
+        assert_eq!(s.expect.len(), 3, "targets and the source are guarded");
+        assert_eq!(tp.notice, None);
+        let snap = tp.new_snapshot.as_ref().expect("planned canonical");
+        assert_eq!(snap.canonical, tasks(&new));
+        assert_eq!(snap.members, vec![tw(79), tw(104), tw(179)]);
+        // the tray did not change
+        let tray_plan = of(&plan, TRAY);
+        assert_eq!(tray_plan.action, Action::Nothing);
+        assert_eq!(tray_plan.reason, Reason::InSync);
+        assert_eq!(tray_plan.new_snapshot, None);
+    }
+
+    #[test]
+    fn change_on_primary_is_the_source() {
+        let new = with(&BASE_L, "applications:d.desktop");
+        let new: Vec<&str> = strs(&new);
+        let plan = Env::new(three(&new, &BASE_L, &BASE_L))
+            .agreed(&BASE_L, &BASE_T, &ALL)
+            .run();
+        let s = sync_of(of(&plan, TASKS));
+        assert_eq!(s.source, Source::Panel(179));
+        assert_eq!(s.targets, vec![tw(104), tw(79)]);
+    }
+
+    #[test]
+    fn same_change_on_two_panels_is_no_conflict() {
+        let new = with(&BASE_L, "applications:d.desktop");
+        let new: Vec<&str> = strs(&new);
+        let plan = Env::new(three(&BASE_L, &new, &new))
+            .agreed(&BASE_L, &BASE_T, &ALL)
+            .run();
+        let tp = of(&plan, TASKS);
+        assert_eq!(tp.reason, Reason::SameChange);
+        assert_eq!(tp.notice, None);
+        let s = sync_of(tp);
+        assert_eq!(s.source, Source::Panel(104));
+        assert_eq!(s.targets, vec![tw(179)]);
+        assert_eq!(s.expect.len(), 3, "both changed panels are guarded");
+    }
+
+    #[test]
+    fn different_changes_on_one_key_primary_wins_with_notice() {
+        let a = with(&BASE_L, "applications:p.desktop");
+        let b = with(&BASE_L, "applications:s.desktop");
+        let plan = Env::new(three(&strs(&a), &strs(&b), &BASE_L))
+            .agreed(&BASE_L, &BASE_T, &ALL)
+            .run();
+        let tp = of(&plan, TASKS);
+        assert_eq!(tp.reason, Reason::Conflict);
+        assert_eq!(
+            tp.notice.as_deref(),
+            Some("Konflikt bei Taskleiste: Panel 104 überschrieben (Hauptmonitor gewinnt)")
+        );
+        let s = sync_of(tp);
+        assert_eq!(s.source, Source::Merged(vec![179, 104]));
+        assert_eq!(launchers(&s.desired), a);
+        assert_eq!(s.targets, vec![tw(104), tw(79)]);
+    }
+
+    #[test]
+    fn different_changes_without_primary_lowest_screen_wins() {
+        let a = with(&BASE_L, "applications:s1.desktop");
+        let b = with(&BASE_L, "applications:s2.desktop");
+        let plan = Env::new(three(&BASE_L, &strs(&a), &strs(&b)))
+            .agreed(&BASE_L, &BASE_T, &ALL)
+            .run();
+        let tp = of(&plan, TASKS);
+        assert_eq!(
+            tp.notice.as_deref(),
+            Some(
+                "Konflikt bei Taskleiste: Panel 79 überschrieben (niedrigster Bildschirm gewinnt)"
+            )
+        );
+        let s = sync_of(tp);
+        assert_eq!(launchers(&s.desired), a);
+        assert_eq!(s.targets, vec![tw(179), tw(79)]);
+    }
+
+    #[test]
+    fn changes_to_different_keys_merge_without_notice() {
+        let a = with(&BASE_L, "applications:d.desktop");
+        let mut r = three(&BASE_L, &BASE_L, &BASE_L);
+        r.results[2].config = Some(tasks(&strs(&a)));
+        let mut other = tasks(&BASE_L);
+        other.vals.insert("indicateAudioStreams".into(), sc("true"));
+        r.results[4].config = Some(other);
+        for w in &mut r.results {
+            w.canon = w.config.as_ref().map(Config::canon);
+            w.fp = w.canon.as_ref().map(Canon::fp);
+        }
+        let plan = Env::new(r).agreed(&BASE_L, &BASE_T, &ALL).run();
+        let tp = of(&plan, TASKS);
+        assert_eq!(tp.reason, Reason::Merged);
+        assert_eq!(tp.notice, None);
+        let s = sync_of(tp);
+        assert_eq!(launchers(&s.desired), a);
+        assert_eq!(s.desired.vals["indicateAudioStreams"], sc("true"));
+        assert_eq!(s.targets.len(), 3);
+    }
+
+    #[test]
+    fn new_panel_with_default_config_is_never_a_source() {
+        // 79 is not a member and has its own default launchers
+        let plan = Env::new(three(&BASE_L, &BASE_L, &["applications:default.desktop"]))
+            .agreed(&BASE_L, &BASE_T, &[179, 104])
+            .run();
+        let tp = of(&plan, TASKS);
+        assert_eq!(tp.reason, Reason::Reassert);
+        let s = sync_of(tp);
+        assert_eq!(s.source, Source::Canonical);
+        assert_eq!(s.desired, tasks(&BASE_L));
+        assert_eq!(s.targets, vec![tw(79)]);
+        assert_eq!(s.expect.keys().copied().collect::<Vec<_>>(), vec![tw(79)]);
+        let snap = tp.new_snapshot.as_ref().expect("members change");
+        assert_eq!(snap.members, vec![tw(79), tw(104), tw(179)]);
+    }
+
+    #[test]
+    fn returning_non_member_is_a_target_while_a_member_changed() {
+        let new = with(&BASE_L, "applications:d.desktop");
+        let plan = Env::new(three(&BASE_L, &strs(&new), &["applications:zzz.desktop"]))
+            .agreed(&BASE_L, &BASE_T, &[179, 104])
+            .run();
+        let s = sync_of(of(&plan, TASKS));
+        assert_eq!(s.source, Source::Panel(104));
+        assert_eq!(launchers(&s.desired), new);
+        assert_eq!(s.targets, vec![tw(179), tw(79)]);
+    }
+
+    #[test]
+    fn recently_written_deviation_is_reasserted_not_a_source() {
+        let new = with(&BASE_L, "applications:d.desktop");
+        let mut env = Env::new(three(&BASE_L, &strs(&new), &BASE_L)).agreed(&BASE_L, &BASE_T, &ALL);
+        env.recent.insert(tw(104), env.t0);
+        let plan = env.run();
+        let tp = of(&plan, TASKS);
+        assert_eq!(tp.reason, Reason::Reassert);
+        let s = sync_of(tp);
+        assert_eq!(s.desired, tasks(&BASE_L));
+        assert_eq!(s.targets, vec![tw(104)]);
+    }
+
+    #[test]
+    fn deviation_after_the_settle_window_is_a_change() {
+        let new = with(&BASE_L, "applications:d.desktop");
+        let mut env = Env::new(three(&BASE_L, &strs(&new), &BASE_L)).agreed(&BASE_L, &BASE_T, &ALL);
+        env.recent.insert(tw(104), env.t0);
+        env.later = SETTLE + Duration::from_millis(1);
+        let plan = env.run();
+        assert_eq!(sync_of(of(&plan, TASKS)).source, Source::Panel(104));
+    }
+
+    #[test]
+    fn pending_snapshot_recovers_the_canonical_config() {
+        let new = with(&BASE_L, "applications:d.desktop");
+        let mut env = Env::new(three(&BASE_L, &strs(&new), &BASE_L)).agreed(&BASE_L, &BASE_T, &ALL);
+        env.snap.set_pending(true);
+        let plan = env.run();
+        assert!(plan.pending_recovery);
+        let tp = of(&plan, TASKS);
+        assert_eq!(tp.reason, Reason::Recovery);
+        let s = sync_of(tp);
+        assert_eq!(s.source, Source::Canonical);
+        assert_eq!(s.desired, tasks(&BASE_L));
+        assert_eq!(s.targets, vec![tw(104)]);
+    }
+
+    #[test]
+    fn primary_mode_ignores_the_snapshot() {
+        let new = with(&BASE_L, "applications:d.desktop");
+        let mut env = Env::new(three(&BASE_L, &strs(&new), &BASE_L)).agreed(&BASE_L, &BASE_T, &ALL);
+        env.mode = SourceMode::Primary;
+        env.snap.set_pending(true);
+        let plan = env.run();
+        assert!(!plan.pending_recovery);
+        let tp = of(&plan, TASKS);
+        assert_eq!(tp.reason, Reason::Primary);
+        let s = sync_of(tp);
+        assert_eq!(s.source, Source::Panel(179));
+        assert_eq!(s.targets, vec![tw(104)]);
+        assert!(
+            tp.new_snapshot.is_none(),
+            "snapshot already holds the primary config"
+        );
+    }
+
+    #[test]
+    fn primary_mode_produces_a_snapshot_when_converged() {
+        let mut env = Env::new(three(&BASE_L, &BASE_L, &BASE_L));
+        env.mode = SourceMode::Primary;
+        let tp = of(&env.run(), TASKS).clone();
+        assert_eq!(tp.action, Action::Nothing);
+        assert_eq!(tp.reason, Reason::InSync);
+        assert_eq!(tp.new_snapshot.map(|s| s.canonical), Some(tasks(&BASE_L)));
+    }
+
+    #[test]
+    fn primary_mode_without_primary_widget_does_nothing() {
+        let r = report(&[
+            (179, 0, Some(tasks(&BASE_L)), None),
+            (104, 1, None, Some(tray(&["x"]))),
+            (79, 2, None, Some(tray(&["y"]))),
+        ]);
+        let mut env = Env::new(r);
+        env.mode = SourceMode::Primary;
+        let tp = of(&env.run(), TRAY).clone();
+        assert_eq!(tp.action, Action::Nothing);
+        assert_eq!(tp.reason, Reason::PrimaryLacksType);
+    }
+
+    fn tray_report(t179: &[&str], t104: &[&str], t79: &[&str]) -> Report {
+        report(&[
+            (179, 0, Some(tasks(&BASE_L)), Some(tray(t179))),
+            (104, 1, Some(tasks(&BASE_L)), Some(tray(t104))),
+            (79, 2, Some(tasks(&BASE_L)), Some(tray(t79))),
+        ])
+    }
+
+    #[test]
+    fn tray_add_and_remove_on_different_panels_are_both_kept() {
+        // 104 adds c, 79 removes a
+        let added = ["org.kde.plasma.a", "org.kde.plasma.b", "org.kde.plasma.c"];
+        let removed = ["org.kde.plasma.b"];
+        let plan = Env::new(tray_report(&BASE_T, &added, &removed))
+            .agreed(&BASE_L, &BASE_T, &ALL)
+            .run();
+        let tp = of(&plan, TRAY);
+        assert_eq!(tp.reason, Reason::Merged);
+        assert_eq!(tp.notice, None);
+        let s = sync_of(tp);
+        assert_eq!(s.source, Source::Merged(vec![104, 79]));
+        assert_eq!(
+            s.desired.vals["extraItems"],
+            set(&["org.kde.plasma.b", "org.kde.plasma.c"])
+        );
+        // everything else stays at the canonical value
+        assert_eq!(s.desired.vals["hiddenItems"], set(&["h"]));
+        assert_eq!(s.targets, vec![yw(179), yw(104), yw(79)]);
+        assert_eq!(s.expect.len(), 3);
+        assert_eq!(
+            tp.new_snapshot.as_ref().map(|n| n.canonical.clone()),
+            Some(s.desired.clone())
+        );
+    }
+
+    #[test]
+    fn tray_same_item_added_twice_and_other_additions_union() {
+        let a = ["org.kde.plasma.a", "org.kde.plasma.b", "x", "y"];
+        let b = ["org.kde.plasma.a", "org.kde.plasma.b", "x", "z"];
+        let plan = Env::new(tray_report(&BASE_T, &a, &b))
+            .agreed(&BASE_L, &BASE_T, &ALL)
+            .run();
+        let tp = of(&plan, TRAY);
+        assert_eq!(tp.notice, None);
+        let s = sync_of(tp);
+        assert_eq!(
+            s.desired.vals["extraItems"],
+            set(&["org.kde.plasma.a", "org.kde.plasma.b", "x", "y", "z"])
+        );
+    }
+
+    #[test]
+    fn force_source_wins_over_everything() {
+        let new = with(&BASE_L, "applications:d.desktop");
+        let forced = with(&BASE_L, "applications:forced.desktop");
+        let mut env =
+            Env::new(three(&BASE_L, &strs(&new), &strs(&forced))).agreed(&BASE_L, &BASE_T, &ALL);
+        env.force = Some(79);
+        let plan = env.run();
+        let tp = of(&plan, TASKS);
+        assert_eq!(tp.reason, Reason::Forced);
+        let s = sync_of(tp);
+        assert_eq!(s.source, Source::Panel(79));
+        assert_eq!(launchers(&s.desired), forced);
+        assert_eq!(s.targets, vec![tw(179), tw(104)]);
+        // 79 has no deviating tray config; its tray config is forced onto the others (equal)
+        assert_eq!(of(&plan, TRAY).action, Action::Nothing);
+    }
+
+    #[test]
+    fn force_source_applies_in_primary_mode_and_skips_types_the_panel_lacks() {
+        let r = report(&[
+            (179, 0, Some(tasks(&BASE_L)), Some(tray(&["x"]))),
+            (104, 1, Some(tasks(&["applications:o.desktop"])), None),
+        ]);
+        let mut env = Env::new(r);
+        env.mode = SourceMode::Primary;
+        env.force = Some(104);
+        let plan = env.run();
+        assert_eq!(sync_of(of(&plan, TASKS)).source, Source::Panel(104));
+        // 104 has no tray: the normal primary rule applies
+        assert_eq!(of(&plan, TRAY).reason, Reason::InSync);
+    }
+
+    #[test]
+    fn pure_reorder_on_a_secondary_panel_is_propagated_in_that_order() {
+        let reordered = [
+            "applications:b.desktop",
+            "applications:a.desktop",
+            "applications:c.desktop",
+        ];
+        let plan = Env::new(three(&BASE_L, &reordered, &BASE_L))
+            .agreed(&BASE_L, &BASE_T, &ALL)
+            .run();
+        let tp = of(&plan, TASKS);
+        assert_eq!(tp.reason, Reason::SingleSource);
+        let s = sync_of(tp);
+        assert_eq!(s.source, Source::Panel(104));
+        assert_eq!(strs(&launchers(&s.desired)), reordered);
+        assert_eq!(s.targets, vec![tw(179), tw(79)]);
+    }
+
+    #[test]
+    fn desired_carries_the_raw_strings_of_the_source() {
+        let raw = [
+            "applications:a.desktop",
+            "file:///usr/share/applications/b.desktop?iconData=ZZ",
+            "applications:c.desktop",
+            "applications:d.desktop",
+        ];
+        let plan = Env::new(three(&BASE_L, &raw, &BASE_L))
+            .agreed(&BASE_L, &BASE_T, &ALL)
+            .run();
+        let s = sync_of(of(&plan, TASKS));
+        assert_eq!(strs(&launchers(&s.desired)), raw);
+    }
+
+    #[test]
+    fn launcher_url_forms_are_not_a_change() {
+        let alt = [
+            "applications:a.desktop",
+            "file:///usr/share/applications/b.desktop?iconData=ZZ",
+            "applications:c.desktop",
+        ];
+        let plan = Env::new(three(&BASE_L, &alt, &BASE_L))
+            .agreed(&BASE_L, &BASE_T, &ALL)
+            .run();
+        assert_eq!(of(&plan, TASKS).action, Action::Nothing);
+    }
+
+    #[test]
+    fn everything_in_sync_plans_nothing_and_no_snapshot_change() {
+        let plan = Env::new(three(&BASE_L, &BASE_L, &BASE_L))
+            .agreed(&BASE_L, &BASE_T, &ALL)
+            .run();
+        for tp in &plan.types {
+            assert_eq!(tp.action, Action::Nothing);
+            assert_eq!(tp.reason, Reason::InSync);
+            assert_eq!(tp.new_snapshot, None);
+        }
+    }
+
+    #[test]
+    fn matching_new_widget_only_updates_the_members() {
+        let plan = Env::new(three(&BASE_L, &BASE_L, &BASE_L))
+            .agreed(&BASE_L, &BASE_T, &[179, 104])
+            .run();
+        let tp = of(&plan, TASKS);
+        assert_eq!(tp.action, Action::Nothing);
+        let snap = tp.new_snapshot.as_ref().expect("members changed");
+        assert_eq!(snap.members, vec![tw(79), tw(104), tw(179)]);
+    }
+
+    #[test]
+    fn scalar_the_target_has_and_desired_lacks_does_not_loop() {
+        let new = with(&BASE_L, "applications:d.desktop");
+        let mut r = three(&BASE_L, &BASE_L, &BASE_L);
+        // 104 changed the launchers and dropped the scalar, 79 still has it
+        let mut changed = tasks(&strs(&new));
+        changed.keys.retain(|k| k != "indicateAudioStreams");
+        changed.vals.remove("indicateAudioStreams");
+        r.results[2].config = Some(changed);
+        for w in &mut r.results {
+            w.canon = w.config.as_ref().map(Config::canon);
+            w.fp = w.canon.as_ref().map(Canon::fp);
+        }
+        let plan = Env::new(r).agreed(&BASE_L, &BASE_T, &ALL).run();
+        let s = sync_of(of(&plan, TASKS));
+        // 179/79 get the new launchers, the scalar cannot be deleted
+        assert_eq!(s.source, Source::Panel(104));
+        assert_eq!(s.targets, vec![tw(179), tw(79)]);
+
+        // when only the scalar is left over, nothing is written
+        let mut r = three(&BASE_L, &BASE_L, &BASE_L);
+        let mut plain = tasks(&BASE_L);
+        plain.keys.retain(|k| k != "indicateAudioStreams");
+        plain.vals.remove("indicateAudioStreams");
+        r.results[0].config = Some(plain.clone());
+        r.results[2].config = Some(plain);
+        for w in &mut r.results {
+            w.canon = w.config.as_ref().map(Config::canon);
+            w.fp = w.canon.as_ref().map(Canon::fp);
+        }
+        let mut env = Env::new(r);
+        env.snap.set_type(
+            TASKS,
+            serde_json::to_value(tasks(&BASE_L).clone()).expect("serialises"),
+            vec![],
+        );
+        // bootstrap: primary lacks the scalar, 104 keeps it and is not targeted
+        let tp = of(&env.run(), TASKS).clone();
+        assert_eq!(tp.action, Action::Nothing);
+        assert_eq!(tp.reason, Reason::Adopted);
+    }
+
+    #[test]
+    fn missing_error_and_negative_screen_widgets_do_not_take_part() {
+        let mut r = three(&BASE_L, &["applications:x.desktop"], &BASE_L);
+        r.results[2].status = Status::Error;
+        let mut env = Env::new(r);
+        let tp = of(&env.run(), TASKS).clone();
+        assert_eq!(tp.action, Action::Nothing);
+        assert_eq!(tp.reason, Reason::Adopted);
+        assert_eq!(
+            tp.new_snapshot.map(|s| s.members),
+            Some(vec![tw(79), tw(179)])
+        );
+        env.report = report(&[
+            (179, 0, Some(tasks(&BASE_L)), None),
+            (50, -1, Some(tasks(&["applications:x.desktop"])), None),
+        ]);
+        let tp = of(&env.run(), TASKS).clone();
+        assert_eq!(tp.reason, Reason::Adopted);
+        assert_eq!(tp.new_snapshot.map(|s| s.members), Some(vec![tw(179)]));
+    }
+
+    #[test]
+    fn live_fixture_only_has_undeletable_scalars_left() {
+        // 104 and 79 differ from the primary only in scalar keys the primary lacks; the
+        // script cannot delete those, so there is nothing to write (and nothing to retry).
+        let json = include_str!("../tests/fixtures/status_v2_live.json");
+        let report = Report::parse(json).expect("fixture parses");
+        let snap = Snapshot::default();
+        let recent = HashMap::new();
+        let plan = decide(&Input {
+            report: &report,
+            snapshot: &snap,
+            mode: SourceMode::Primary,
+            recently_written: &recent,
+            now: Instant::now(),
+            settle: SETTLE,
+            force_source: None,
+        });
+        let tp = of(&plan, TASKS);
+        assert_eq!(tp.action, Action::Nothing);
+        assert_eq!(tp.reason, Reason::InSync);
+        let members = tp.new_snapshot.as_ref().map(|n| n.members.clone());
+        assert_eq!(members, Some(vec![82, 107, 182]));
+        // only the primary has a tray in the fixture
+        assert_eq!(of(&plan, TRAY).action, Action::Nothing);
     }
 }
