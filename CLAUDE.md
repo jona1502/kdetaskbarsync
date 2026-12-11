@@ -32,7 +32,7 @@ Im Zweifel nimmt der Orchestrator `medium`. Scheitert ein Worker, startet er den
    - mit PLAN.md und den Abnahmekriterien abgleichen
 
    Bei Mängeln gehen konkrete Fixes an denselben Worker (SendMessage) oder an einen neuen Worker.
-4. **PR:** Der Orchestrator pusht den Branch und erstellt den PR gegen `main` (`gh pr create --base main`).
+4. **PR und Merge:** Der Orchestrator pusht den Branch, erstellt den PR gegen `main` (`gh pr create --base main`) und merged ihn mit Merge-Commit.
 5. **Bericht an den User:** kurz
    - was gebaut wurde
    - PR-Link
@@ -45,7 +45,7 @@ Im Zweifel nimmt der Orchestrator `medium`. Scheitert ein Worker, startet er den
 - Jede Änderung geht per PR auf `main`. Kein direkter Push auf `main`. Einzige Ausnahme war der initiale Commit.
 - Squash-Merges sind im GitHub-Repo deaktiviert.
 - **Keine Squash-Merges.** Gemergt wird mit Merge-Commit, damit die einzelnen Commits erhalten bleiben. Commits auf dem Branch sind deshalb sauber und sinnvoll geschnitten. Keine „wip“- oder „fix typo“-Ketten: Review-Fixes werden vor dem PR in die passenden Commits eingearbeitet (`git commit --fixup` + `git rebase --autosquash`, nicht interaktiv).
-- **Claude merged nie.** Das macht der User.
+- **Der Orchestrator merged selbst** (`gh pr merge --merge`), sobald das Review durch ist und die Quality-Gates lokal auf dem aktuellen Stand von `main` grün sind. Konflikte löst er vorher per Rebase des Feature-Branches. Solange GitHub Actions nicht läuft (Billing-Problem im Account), gelten die lokalen Gates.
 - Ein PR pro abgeschlossenem Task, möglichst klein und reviewbar.
 - **Viele kleine Commits:** Jeder logische Schritt bekommt einen eigenen Commit, z. B. Dependency hinzufügen, Modul-Stub, Logik, Tests, Doku. Jeder Commit kompiliert für sich. Lieber zehn kleine als ein großer Commit.
 - Commit-Messages auf Englisch im Stil von Conventional Commits (`feat: …`, `fix: …`, `chore: …`, `docs: …`).
