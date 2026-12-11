@@ -107,7 +107,7 @@ src/
   sync.js       Status-/Klon-Skript (per include_str! eingebettet); liefert pro Widget `config`, `canon`, `fp` und schreibt einen übergebenen `DESIRED`-Zustand (optional mit `EXPECT`/`TARGETS`)
   config.rs     typisiertes Widget-Config-Modell, kanonische Vergleichsform (`Canon`) und Fingerprint
   watcher.rs    inotify + Debounce
-  app.rs        Worker-Thread: Status, Sync, Retry, Auto-Sync
+  app.rs        Worker-Thread: Status, Planner, Snapshot, Sync, Poll-Tick, Retry, Auto-Sync
   tray.rs       ksni-Icon und Menü
   ui.rs         Slint-Fenster, ViewState und UiCommand
   view.rs       AppEvent → ViewState/Tooltip (reine Funktionen, getestet)
@@ -149,16 +149,16 @@ Details: [docs/phase0-findings.md](docs/phase0-findings.md)
 ### Phase 4 – Jeder Monitor als Quelle & Echtzeit-Umsortieren
 Design: [docs/multi-source.md](docs/multi-source.md)
 - [ ] Spike Trigger-Latenz: ist eine UI-Änderung sofort im Speicher sichtbar (Gate fürs Polling)?
-- [ ] Normalisierung für den Vergleich (Activity-Präfix, `iconData`, `file:///`)
-- [ ] Script-Modus `fp` (nur Fingerprints, < 5 ms)
-- [ ] Poll-Tick im Worker (`poll_ms`, adaptive Drosselung)
-- [ ] `sync.js` v2: `config`/`canon`/`fp`, `DESIRED`/`EXPECT`/`TARGETS`
-- [ ] `config.rs`
-- [ ] `snapshot.rs`
+- [x] Normalisierung für den Vergleich (Activity-Präfix, `iconData`, `file:///`)
+- [x] Script-Modus `fp` (nur Fingerprints). Gemessen: ca. 13 ms Wanduhrzeit bei 4 Widgets, davon ca. 10,5 ms Grundkosten jedes `evaluateScript`-Aufrufs (die Marke < 5 ms ist per D-Bus nicht erreichbar, die Drosselung rechnet mit der gemessenen Zeit)
+- [x] Poll-Tick im Worker (`poll_ms`, adaptive Drosselung)
+- [x] `sync.js` v2: `config`/`canon`/`fp`, `DESIRED`/`EXPECT`/`TARGETS`
+- [x] `config.rs`
+- [x] `snapshot.rs`
 - [ ] `ReorderStrategy`-Refactor
-- [ ] Planner (rein, getestet)
-- [ ] Worker-Integration
-- [ ] Latenz: Debounce senken, Timing-Logs, ggf. Polling
+- [x] Planner (rein, getestet)
+- [x] Worker-Integration (Planner, Snapshot mit Write-ahead, Compare-and-Swap, Flip-Flop-Schutz, `--status` read-only, `--sync` über den Planner)
+- [x] Latenz: Debounce auf 110 ms, Timing-Logs (`--headless`), Polling
 - [x] Live-Reorder-Strategie
 - [ ] Quellmodus-UI (Schalter, „Quelle“, Konflikt-Hinweis)
 - [ ] Doku

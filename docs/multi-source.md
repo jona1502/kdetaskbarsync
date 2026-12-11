@@ -68,8 +68,10 @@ Später optional: 3-Wege-Merge, Konflikt-Buttons, Backup.
 - Nur bei geänderten Fingerprints folgt die volle Status-Abfrage.
 - Latenz App-Anteil: ~0,5 s im Schnitt, ~0,9 s worst case.
 - **Gate:** Ein Spike misst zuerst, ob eine Änderung aus der Oberfläche sofort im Speicher sichtbar ist. Sonst trägt das Polling nicht.
-- Debounce von 300 ms auf ~110 ms senken.
+- Debounce von 300 ms auf ~110 ms senken (umgesetzt).
 - Latenzbudget App-Anteil: ~300 ms.
+- Messung `fp`: ca. 13 ms Wanduhrzeit bei 4 Widgets. Ein leeres Skript braucht schon ca. 10,5 ms, das Ziel < 5 ms ist per `evaluateScript` also nicht erreichbar. Die Drosselung (Intervall >= 50 x letzte Dauer, höchstens 10 s Zuschlag) rechnet mit der gemessenen Zeit.
+- Ein `ConfigChanged` vom Watcher läuft durch dasselbe Fingerprint-Gate: Plasma-Speichervorgänge ohne Änderung an den beobachteten Widgets und das Echo eigener Writes kosten nur einen `fp`-Aufruf.
 
 ## Umsortieren
 
