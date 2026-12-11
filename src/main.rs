@@ -7,6 +7,9 @@
 
 mod app;
 mod autostart;
+#[cfg_attr(not(test), allow(dead_code))]
+// canon/fp are for the planner (next step) and the parity tests
+mod config;
 mod fsutil;
 mod icons;
 mod instance;
@@ -89,6 +92,7 @@ fn cell(result: Option<&WidgetResult>) -> &'static str {
         Some(Status::Differs) => "⚠ weicht ab",
         Some(Status::Missing) => "– fehlt",
         Some(Status::Error) => "✗ Fehler",
+        Some(Status::NoBaseline) => "– ohne Vorgabe",
     }
 }
 
@@ -116,10 +120,13 @@ fn render_table(report: &Report) -> String {
         }
     }
 
-    let mut out = format!(
-        "Master: Panel {} auf Screen {} (Plasma {})\n\n",
-        report.master.panel, report.master.screen, report.plasma
-    );
+    let mut out = match &report.master {
+        Some(m) => format!(
+            "Master: Panel {} auf Screen {} (Plasma {})\n\n",
+            m.panel, m.screen, report.plasma
+        ),
+        None => format!("Master: – (Plasma {})\n\n", report.plasma),
+    };
     for line in &table {
         let padded: Vec<String> = line
             .iter()

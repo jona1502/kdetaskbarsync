@@ -1,0 +1,285 @@
+//! Typed model of a widget's `[General]` config as `sync.js` reads and accepts it, plus the
+//! canonical comparison form (`Canon`) and its fingerprint.
+//!
+//! The canonicalisation rules must stay identical to `canonOf`/`fpOf` in `sync.js`; the
+//! parity tests compare both implementations on fixtures produced by the script.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// Keys whose elements are launcher URLs; they are normalised for comparison (never for writing).
+const LAUNCHER_LISTS: [&str; 2] = ["launchers", "groupingLauncherUrlBlacklist"];
+
+/// A config value: a scalar string or a list of strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Value {
+    List(Vec<String>),
+    Scalar(String),
+}
+
+/// One `[General]` key with the type information the script derived.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// The value is a list (written as a JS array).
+    pub list: bool,
+    /// The list is a set: its order is irrelevant.
+    pub set: bool,
+    pub v: Value,
+}
+
+impl Entry {
+    /// Canonical value: scalars become zero or one element, set-lists are sorted and launcher
+    /// URLs normalised. An empty result means "empty or missing".
+    fn canon_values(&self, key: &str) -> Vec<String> {
+        let mut values = match &self.v {
+            Value::List(items) => items.clone(),
+            Value::Scalar(s) if s.is_empty() => Vec::new(),
+            Value::Scalar(s) => vec![s.clone()],
+        };
+        if LAUNCHER_LISTS.contains(&key) {
+            for v in &mut values {
+                *v = normalize_launcher(v);
+            }
+        }
+        if self.list && self.set {
+            values.sort();
+        }
+        values
+    }
+}
+
+/// The typed `[General]` map of one widget; also the shape of one `DESIRED` entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Config {
+    pub keys: Vec<String>,
+    pub vals: BTreeMap<String, Entry>,
+}
+
+/// What every participant of a widget type should look like, by widget plugin id.
+pub type Desired = BTreeMap<String, Config>;
+
+impl Config {
+    /// Canonical comparison form, see [`Canon`].
+    pub fn canon(&self) -> Canon {
+        let map = self
+            .vals
+            .iter()
+            .filter_map(|(key, entry)| {
+                let values = entry.canon_values(key);
+                (!values.is_empty()).then(|| (key.clone(), values))
+            })
+            .collect();
+        Canon(map)
+    }
+}
+
+/// Canonical comparison form of a config: key to list of strings, keys sorted, empty values
+/// omitted, scalar and one-element list equal, set-lists sorted, launchers normalised.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Canon(pub BTreeMap<String, Vec<String>>);
+
+impl Canon {
+    /// Deterministic fingerprint: compact JSON with sorted keys (same bytes as `fpOf` in `sync.js`).
+    pub fn fp(&self) -> String {
+        // Serialising a string-keyed map of string lists cannot fail.
+        serde_json::to_string(&self.0).unwrap_or_default()
+    }
+}
+
+/// Canonical form of one launcher entry, used only for comparison:
+///
+/// 1. an optional activity prefix `[uuid,uuid]\n` stays, with the uuids sorted;
+/// 2. an `iconData` query parameter is dropped (other parameters stay);
+/// 3. `file:///.../applications/.../X.desktop` becomes `applications:X.desktop`;
+/// 4. everything else (`preferred://...`, `applications:...`) is kept verbatim.
+pub fn normalize_launcher(s: &str) -> String {
+    let (prefix, body) = split_activity_prefix(s);
+    let body = strip_icon_data(body);
+    let body = desktop_file_url_to_applications(&body).unwrap_or(body);
+    prefix + &body
+}
+
+/// Splits `[a,b]\nrest` into the prefix with sorted ids (`[a,b]\n`) and `rest`.
+fn split_activity_prefix(s: &str) -> (String, &str) {
+    if let Some(close) = s.find(']')
+        && s.starts_with('[')
+        && let Some(body) = s[close + 1..].strip_prefix('\n')
+    {
+        let inner = &s[1..close];
+        let mut ids: Vec<&str> = if inner.is_empty() {
+            Vec::new()
+        } else {
+            inner.split(',').map(str::trim).collect()
+        };
+        ids.sort_unstable();
+        return (format!("[{}]\n", ids.join(",")), body);
+    }
+    (String::new(), s)
+}
+
+/// Removes the `iconData` parameter from the query; drops the `?` if nothing else is left.
+fn strip_icon_data(body: &str) -> String {
+    let Some((path, query)) = body.split_once('?') else {
+        return body.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|p| *p != "iconData" && !p.starts_with("iconData="))
+        .collect();
+    if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", kept.join("&"))
+    }
+}
+
+/// `file:///.../applications/.../X.desktop` to `applications:X.desktop`.
+fn desktop_file_url_to_applications(body: &str) -> Option<String> {
+    let path = body.strip_prefix("file:///")?;
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    // `applications` must be a whole directory component
+    let in_applications = dir.split('/').any(|part| part == "applications");
+    if in_applications && name.len() > ".desktop".len() && name.ends_with(".desktop") {
+        Some(format!("applications:{name}"))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(set: bool, items: &[&str]) -> Entry {
+        Entry {
+            list: true,
+            set,
+            v: Value::List(items.iter().map(|s| s.to_string()).collect()),
+        }
+    }
+
+    fn scalar(s: &str) -> Entry {
+        Entry {
+            list: false,
+            set: false,
+            v: Value::Scalar(s.to_string()),
+        }
+    }
+
+    fn config(entries: Vec<(&str, Entry)>) -> Config {
+        Config {
+            keys: entries.iter().map(|(k, _)| k.to_string()).collect(),
+            vals: entries
+                .into_iter()
+                .map(|(k, e)| (k.to_string(), e))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn empty_values_are_omitted() {
+        let c = config(vec![
+            ("a", scalar("")),
+            ("b", list(true, &[])),
+            ("c", scalar("x")),
+        ]);
+        let canon = c.canon();
+        assert_eq!(canon.0.len(), 1);
+        assert_eq!(canon.0["c"], ["x"]);
+        assert_eq!(canon.fp(), r#"{"c":["x"]}"#);
+        assert_eq!(Config::default().canon().fp(), "{}");
+    }
+
+    #[test]
+    fn scalar_equals_one_element_list() {
+        let a = config(vec![("k", scalar("v"))]).canon();
+        let b = config(vec![("k", list(false, &["v"]))]).canon();
+        assert_eq!(a, b);
+        assert_eq!(a.fp(), b.fp());
+    }
+
+    #[test]
+    fn sets_are_sorted_ordered_lists_keep_order() {
+        let set = config(vec![("extraItems", list(true, &["b", "a"]))]).canon();
+        assert_eq!(set.0["extraItems"], ["a", "b"]);
+        let ordered = config(vec![("other", list(false, &["b", "a"]))]).canon();
+        assert_eq!(ordered.0["other"], ["b", "a"]);
+    }
+
+    #[test]
+    fn fp_is_sorted_compact_json() {
+        let c = config(vec![("z", scalar("1")), ("a", list(false, &["x", "y"]))]);
+        assert_eq!(c.canon().fp(), r#"{"a":["x","y"],"z":["1"]}"#);
+    }
+
+    #[test]
+    fn launcher_normalisation_rules() {
+        let n = normalize_launcher;
+        assert_eq!(n("applications:a.desktop"), "applications:a.desktop");
+        assert_eq!(n("preferred://browser"), "preferred://browser");
+        assert_eq!(
+            n("file:///usr/share/applications/org.kde.konsole.desktop"),
+            "applications:org.kde.konsole.desktop"
+        );
+        assert_eq!(
+            n("file:///home/u/.local/share/applications/sub/x.desktop"),
+            "applications:x.desktop"
+        );
+        assert_eq!(
+            n("file:///home/u/other/x.desktop"),
+            "file:///home/u/other/x.desktop"
+        );
+        assert_eq!(
+            n("applications:a.desktop?iconData=ZZZ"),
+            "applications:a.desktop"
+        );
+        assert_eq!(
+            n("applications:a.desktop?x=1&iconData=ZZZ&y=2"),
+            "applications:a.desktop?x=1&y=2"
+        );
+        assert_eq!(
+            n("[b,a]\napplications:a.desktop"),
+            "[a,b]\napplications:a.desktop"
+        );
+        assert_eq!(
+            n("[b, a]\nfile:///usr/share/applications/k.desktop?iconData=Q"),
+            "[a,b]\napplications:k.desktop"
+        );
+        assert_eq!(n("[]\nx"), "[]\nx");
+        // a bracket without the newline is not an activity prefix
+        assert_eq!(n("[b,a] x"), "[b,a] x");
+    }
+
+    #[test]
+    fn launcher_normalisation_only_applies_to_launcher_keys() {
+        let c = config(vec![
+            (
+                "launchers",
+                list(false, &["applications:a.desktop?iconData=1"]),
+            ),
+            ("other", list(false, &["applications:a.desktop?iconData=1"])),
+        ]);
+        let canon = c.canon();
+        assert_eq!(canon.0["launchers"], ["applications:a.desktop"]);
+        assert_eq!(canon.0["other"], ["applications:a.desktop?iconData=1"]);
+    }
+
+    #[test]
+    fn desired_shape_matches_the_script_input() {
+        let mut desired = Desired::new();
+        desired.insert(
+            "org.kde.plasma.systemtray".into(),
+            config(vec![("extraItems", list(true, &["a"])), ("s", scalar("1"))]),
+        );
+        let json = serde_json::to_string(&desired).expect("serialises");
+        assert_eq!(
+            json,
+            r#"{"org.kde.plasma.systemtray":{"keys":["extraItems","s"],"vals":{"extraItems":{"list":true,"set":true,"v":["a"]},"s":{"list":false,"set":false,"v":"1"}}}}"#
+        );
+        let back: Desired = serde_json::from_str(&json).expect("round trip");
+        assert_eq!(back, desired);
+    }
+}

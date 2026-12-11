@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::plasma::{Plasma, PlasmaApi, PlasmaError, Report};
+use crate::plasma::{Plasma, PlasmaApi, PlasmaError, Report, ScriptInput};
 use crate::state::State;
 use crate::watcher;
 
@@ -116,6 +116,14 @@ pub fn spawn(state: State, observer: impl Fn(AppEvent) + Send + 'static) -> io::
     Ok(AppHandle { tx, join })
 }
 
+/// The script input that makes all panels equal to the master of `before`.
+fn input_for(before: &Report) -> ScriptInput {
+    ScriptInput {
+        desired: Some(before.desired_from_master()),
+        ..ScriptInput::default()
+    }
+}
+
 /// One-shot sync for the command line: same two-step reorder workaround as the worker,
 /// but blocking. `on_pause` runs right before the pause so the caller can tell the user.
 /// Returns the status after syncing.
@@ -124,11 +132,12 @@ pub fn sync_once<P: PlasmaApi>(
     reorder_wait: Duration,
     on_pause: impl FnOnce(),
 ) -> Result<Report, PlasmaError> {
-    if api.prepare_reorder()?.has_reorder_only() {
+    let input = input_for(&api.status()?);
+    if api.prepare_reorder_with(&input)?.has_reorder_only() {
         on_pause();
         thread::sleep(reorder_wait);
     }
-    api.sync()?;
+    api.sync_with(&input)?;
     api.status()
 }
 
@@ -223,7 +232,8 @@ where
             }
             Msg::SyncNow => {
                 self.stuck_syncs = 0;
-                let report = self.sync_cycle()?;
+                let before = self.call(|p| p.status())?;
+                let report = self.sync_cycle(&before)?;
                 self.emit_status(report);
                 Ok(())
             }
@@ -260,7 +270,7 @@ where
             self.emit_status(report);
             return Ok(());
         }
-        let after = self.sync_cycle()?;
+        let after = self.sync_cycle(&report)?;
         if after.needs_sync() {
             self.stuck_syncs += 1;
         } else {
@@ -271,19 +281,21 @@ where
     }
 
     /// Writes the master's values to the other panels and returns the status afterwards.
+    /// `before` is the status the decision is based on: its master config is the desired state.
     ///
     /// The taskmanager ignores a pure reorder of `launchers` (Phase 0), so first
     /// `prepare_reorder` writes the lists without the moved entries; after a pause the normal
     /// sync adds them back, which is applied live. We prepare *before* syncing because only
     /// then the old order is still known. `Shutdown` interrupts the pause; other messages
     /// are queued and handled afterwards (our own writes just yield "in sync" then).
-    fn sync_cycle(&mut self) -> Res<Report> {
-        let prepared = self.call(|p| p.prepare_reorder())?;
+    fn sync_cycle(&mut self, before: &Report) -> Res<Report> {
+        let input = input_for(before);
+        let prepared = self.call(|p| p.prepare_reorder_with(&input))?;
         if prepared.has_reorder_only() {
             let pause = self.timing.reorder_wait;
             self.wait(pause)?;
         }
-        let done = self.call(|p| p.sync())?;
+        let done = self.call(|p| p.sync_with(&input))?;
         self.last_sync = Some(SystemTime::now());
         if let Some(first) = done.errors.first() {
             self.report_error(format!("sync: {first}"));
@@ -388,12 +400,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plasma::Status;
+    use crate::plasma::{Mode, Status};
     use std::cell::RefCell;
     use std::rc::Rc;
 
     const LIVE: &str = include_str!("../tests/fixtures/status_live.json");
     const MIXED: &str = include_str!("../tests/fixtures/sync_mixed.json");
+    const LIVE_V2: &str = include_str!("../tests/fixtures/status_v2_live.json");
 
     fn parse(json: &str) -> Report {
         Report::parse(json).expect("fixture parses")
@@ -420,11 +433,15 @@ mod tests {
     #[derive(Default)]
     struct Sim {
         log: Vec<&'static str>,
+        /// Script mode and input of every call, in order.
+        inputs: Vec<(Mode, ScriptInput)>,
         dirty: bool,
         /// The difference is a pure reorder: `prepare_reorder` touches something.
         reorder: bool,
         /// A sync that never fixes anything.
         stuck: bool,
+        /// Status reports come from the v2 live fixture, i.e. they carry configs.
+        v2: bool,
         /// Errors returned by the next calls, in order.
         fail_next: VecDeque<PlasmaError>,
         /// Errors returned by the next connection attempts, in order.
@@ -452,20 +469,38 @@ mod tests {
     }
 
     impl PlasmaApi for Fake {
-        fn status(&self) -> Result<Report, PlasmaError> {
+        fn run(&self, mode: Mode, input: &ScriptInput) -> Result<Report, PlasmaError> {
+            self.0.borrow_mut().inputs.push((mode, input.clone()));
+            match mode {
+                Mode::Status => self.status_impl(),
+                Mode::Sync => self.sync_impl(),
+                Mode::PrepareReorder => self.prepare_impl(),
+            }
+        }
+    }
+
+    impl Fake {
+        fn status_impl(&self) -> Result<Report, PlasmaError> {
             self.enter("status")?;
             let mut sim = self.0.borrow_mut();
             if Some(sim.count("status")) == sim.dirty_at_status_call {
                 sim.dirty = true;
             }
-            Ok(if sim.dirty {
+            let mut report = if sim.dirty {
                 differs_report()
             } else {
                 parse(LIVE)
-            })
+            };
+            if sim.v2 {
+                let v2 = parse(LIVE_V2);
+                for (w, v2w) in report.results.iter_mut().zip(&v2.results) {
+                    w.config = v2w.config.clone();
+                }
+            }
+            Ok(report)
         }
 
-        fn sync(&self) -> Result<Report, PlasmaError> {
+        fn sync_impl(&self) -> Result<Report, PlasmaError> {
             self.enter("sync")?;
             let mut sim = self.0.borrow_mut();
             if !sim.stuck {
@@ -474,7 +509,7 @@ mod tests {
             Ok(parse(LIVE))
         }
 
-        fn prepare_reorder(&self) -> Result<Report, PlasmaError> {
+        fn prepare_impl(&self) -> Result<Report, PlasmaError> {
             self.enter("prepare")?;
             let sim = self.0.borrow();
             Ok(if sim.dirty && sim.reorder {
@@ -844,6 +879,48 @@ mod tests {
         assert_eq!(sim.0.borrow().count("sync"), MAX_STUCK_SYNCS as usize + 1);
     }
 
+    /// Every write call gets the master's config of the status call before it as DESIRED,
+    /// and nothing else (no EXPECT/TARGETS yet).
+    #[test]
+    fn writes_get_the_master_config_as_desired_state() {
+        let sim = dirty_sim();
+        sim.0.borrow_mut().reorder = true;
+        sim.0.borrow_mut().v2 = true;
+        let expected = parse(LIVE_V2).desired_from_master();
+        assert_eq!(expected.len(), 2);
+        run_until(&sim, true, &[], 1);
+        let sim = sim.0.borrow();
+        let writes: Vec<_> = sim
+            .inputs
+            .iter()
+            .filter(|(mode, _)| *mode != Mode::Status)
+            .collect();
+        assert_eq!(writes.len(), 2, "prepare and sync");
+        assert_eq!(writes[0].0, Mode::PrepareReorder);
+        assert_eq!(writes[1].0, Mode::Sync);
+        for (_, input) in writes {
+            assert_eq!(input.desired.as_ref(), Some(&expected));
+            assert!(input.expect.is_none() && input.targets.is_none());
+        }
+        assert!(
+            sim.inputs
+                .iter()
+                .filter(|(mode, _)| *mode == Mode::Status)
+                .all(|(_, input)| *input == ScriptInput::default()),
+            "status calls stay legacy"
+        );
+    }
+
+    #[test]
+    fn sync_now_reads_the_status_first() {
+        let sim = Fake::default();
+        run(&sim, false, &[Msg::SyncNow]);
+        assert_eq!(
+            sim.0.borrow().log,
+            ["status", "status", "prepare", "sync", "status"]
+        );
+    }
+
     #[test]
     fn watcher_event_becomes_config_changed() {
         assert_eq!(Msg::from(watcher::Event::ConfigChanged), Msg::ConfigChanged);
@@ -865,7 +942,11 @@ mod tests {
         let report = sync_once(&sim, Duration::from_millis(1), || paused = true).expect("syncs");
         assert!(paused);
         assert!(report.is_all_in_sync());
-        assert_eq!(sim.0.borrow().log, ["prepare", "sync", "status"]);
+        assert_eq!(
+            sim.0.borrow().log,
+            ["status", "prepare", "sync", "status"],
+            "the desired state comes from a status call first"
+        );
 
         let sim = dirty_sim();
         let mut paused = false;

@@ -104,7 +104,8 @@ Was nicht gemacht wird:
 src/
   main.rs       Start, Threads verbinden
   plasma.rs     D-Bus → evaluateScript, JSON parsen
-  sync.js       Status-/Klon-Skript (per include_str! eingebettet)
+  sync.js       Status-/Klon-Skript (per include_str! eingebettet); liefert pro Widget `config`, `canon`, `fp` und schreibt einen übergebenen `DESIRED`-Zustand (optional mit `EXPECT`/`TARGETS`)
+  config.rs     typisiertes Widget-Config-Modell, kanonische Vergleichsform (`Canon`) und Fingerprint
   watcher.rs    inotify + Debounce
   app.rs        Worker-Thread: Status, Sync, Retry, Auto-Sync
   tray.rs       ksni-Icon und Menü

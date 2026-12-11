@@ -1,10 +1,13 @@
 //! Plasma D-Bus access: runs scripts via `evaluateScript` and parses the JSON result.
 
+use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt;
 
 use serde::Deserialize;
 use zbus::blocking::Connection;
+
+use crate::config::{Canon, Config, Desired};
 
 const SERVICE: &str = "org.kde.plasmashell";
 const PATH: &str = "/PlasmaShell";
@@ -110,6 +113,8 @@ pub enum Status {
     Missing,
     /// Reading or writing this widget threw in the script.
     Error,
+    /// Script ran with a desired state that has no entry for this widget type.
+    NoBaseline,
 }
 
 impl Mode {
@@ -122,9 +127,45 @@ impl Mode {
     }
 }
 
-/// Builds the full script for `mode`: the `var MODE` line followed by `sync.js`.
-fn build_script(mode: Mode) -> String {
-    format!("var MODE = \"{}\";\n{SYNC_JS}", mode.as_str())
+/// Optional input lines of the script besides `MODE` (see the header of `sync.js`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptInput {
+    /// `var DESIRED`: the config every participant of a widget type must get. Without it the
+    /// script uses the legacy master (the primary panel) as baseline.
+    pub desired: Option<Desired>,
+    /// `var EXPECT`: widget id to fingerprint; a widget that no longer has this fp is not written
+    /// and comes back with `stale: true`.
+    pub expect: Option<BTreeMap<u32, String>>,
+    /// `var TARGETS`: panel ids the script may write to; `Some(vec![])` forbids all writes.
+    pub targets: Option<Vec<u32>>,
+}
+
+/// Serialises `value` as a JS literal that is safe to embed in a script: valid JSON, with the
+/// characters that JS treats differently from JSON escaped (U+2028/U+2029 are line terminators
+/// before ES2019) and `</` broken up defensively.
+fn js_literal<T: serde::Serialize>(value: &T) -> Result<String, serde_json::Error> {
+    let json = serde_json::to_string(value)?;
+    Ok(json
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+        .replace("</", "<\\/"))
+}
+
+/// Builds the full script: the `var MODE` line, the optional `DESIRED`/`EXPECT`/`TARGETS`
+/// lines (one line each), then `sync.js`.
+fn build_script(mode: Mode, input: &ScriptInput) -> Result<String, serde_json::Error> {
+    let mut script = format!("var MODE = \"{}\";\n", mode.as_str());
+    if let Some(desired) = &input.desired {
+        script.push_str(&format!("var DESIRED = {};\n", js_literal(desired)?));
+    }
+    if let Some(expect) = &input.expect {
+        script.push_str(&format!("var EXPECT = {};\n", js_literal(expect)?));
+    }
+    if let Some(targets) = &input.targets {
+        script.push_str(&format!("var TARGETS = {};\n", js_literal(targets)?));
+    }
+    script.push_str(SYNC_JS);
+    Ok(script)
 }
 
 /// The panel all other panels are synced from.
@@ -134,6 +175,14 @@ pub struct Master {
     pub screen: i32,
     /// Number of panels found on screen 0 (the first with a watched widget wins).
     pub candidates: u32,
+}
+
+/// The panel whose config the other panels follow: the first panel on screen 0 that has a
+/// watched widget. `None` in [`Report`] if there is no such panel.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Primary {
+    pub panel: u32,
+    pub screen: i32,
 }
 
 /// One entry of `results`: a widget type on a panel.
@@ -166,6 +215,21 @@ pub struct WidgetResult {
     /// Script exception text for `error`.
     #[serde(default)]
     pub error: Option<String>,
+    /// Typed `[General]` config as read at the end of the run (absent for `missing`/`error`).
+    #[serde(default)]
+    pub config: Option<Config>,
+    /// Canonical comparison form of `config`, computed by the script.
+    #[serde(default)]
+    pub canon: Option<Canon>,
+    /// Fingerprint of `canon`; what a later compare-and-swap write expects.
+    #[serde(default)]
+    pub fp: Option<String>,
+    /// The write was skipped because the widget no longer matched its `EXPECT` fingerprint.
+    #[serde(default)]
+    pub stale: bool,
+    /// The widget differs but its panel is not in `TARGETS`, so it was not written.
+    #[serde(default)]
+    pub not_targeted: bool,
 }
 
 /// A panel the script did not look at.
@@ -182,7 +246,11 @@ pub struct Report {
     pub mode: Mode,
     /// plasmashell version.
     pub plasma: String,
-    pub master: Master,
+    /// Legacy reference panel; `None` if there is no panel on screen 0.
+    pub master: Option<Master>,
+    /// First screen-0 panel with a watched widget; `None` if there is none.
+    #[serde(default)]
+    pub primary: Option<Primary>,
     #[serde(default)]
     pub results: Vec<WidgetResult>,
     #[serde(default)]
@@ -237,6 +305,21 @@ impl WidgetResult {
 }
 
 impl Report {
+    /// The legacy master's config per widget type (first widget of each type): the desired
+    /// state that makes every panel equal to the master. Empty if the report carries no
+    /// configs, which makes the script compare and write nothing.
+    pub fn desired_from_master(&self) -> Desired {
+        let mut desired = Desired::new();
+        for w in self.results.iter().filter(|w| w.status == Status::Master) {
+            if let Some(config) = &w.config {
+                desired
+                    .entry(w.widget_type.clone())
+                    .or_insert_with(|| config.clone());
+            }
+        }
+        desired
+    }
+
     /// True if every compared widget matches the master (`missing` widgets are ignored,
     /// they cannot be fixed by syncing) and the script reported no errors.
     pub fn is_all_in_sync(&self) -> bool {
@@ -269,7 +352,7 @@ impl Report {
                     rows.push(PanelRow {
                         panel: w.panel,
                         screen: w.screen,
-                        is_master: w.panel == self.master.panel,
+                        is_master: self.master.as_ref().is_some_and(|m| m.panel == w.panel),
                         taskbar: None,
                         tray: None,
                     });
@@ -290,13 +373,41 @@ impl Report {
 /// What the app core needs from plasmashell. [`Plasma`] is the real implementation;
 /// tests substitute a fake with canned reports.
 pub trait PlasmaApi {
-    /// Read-only: compares all panels against the master.
-    fn status(&self) -> Result<Report, PlasmaError>;
-    /// Writes differing values from the master to the other panels.
-    fn sync(&self) -> Result<Report, PlasmaError>;
+    /// Runs the script in `mode` with the optional `input` lines.
+    fn run(&self, mode: Mode, input: &ScriptInput) -> Result<Report, PlasmaError>;
+
+    /// Read-only: compares all panels against the master (or `input.desired`).
+    fn status_with(&self, input: &ScriptInput) -> Result<Report, PlasmaError> {
+        self.run(Mode::Status, input)
+    }
+
+    /// Writes differing values to the participants.
+    fn sync_with(&self, input: &ScriptInput) -> Result<Report, PlasmaError> {
+        self.run(Mode::Sync, input)
+    }
+
     /// Reorder workaround step 1. Widgets it touched have `reorder_only_keys` set
     /// (see [`Report::has_reorder_only`]); the full list must be written (`sync`) later.
-    fn prepare_reorder(&self) -> Result<Report, PlasmaError>;
+    fn prepare_reorder_with(&self, input: &ScriptInput) -> Result<Report, PlasmaError> {
+        self.run(Mode::PrepareReorder, input)
+    }
+
+    /// [`status_with`](Self::status_with) without input: legacy master baseline.
+    fn status(&self) -> Result<Report, PlasmaError> {
+        self.status_with(&ScriptInput::default())
+    }
+
+    /// [`sync_with`](Self::sync_with) without input: legacy master baseline.
+    #[allow(dead_code)] // convenience for callers that always sync against the legacy master
+    fn sync(&self) -> Result<Report, PlasmaError> {
+        self.sync_with(&ScriptInput::default())
+    }
+
+    /// [`prepare_reorder_with`](Self::prepare_reorder_with) without input.
+    #[allow(dead_code)] // convenience, see `sync`
+    fn prepare_reorder(&self) -> Result<Report, PlasmaError> {
+        self.prepare_reorder_with(&ScriptInput::default())
+    }
 }
 
 /// Client for plasmashell's scripting interface; holds one session-bus connection.
@@ -310,9 +421,11 @@ impl Plasma {
         let conn = Connection::session().map_err(PlasmaError::Connection)?;
         Ok(Self { conn })
     }
+}
 
-    fn run(&self, mode: Mode) -> Result<Report, PlasmaError> {
-        let script = build_script(mode);
+impl PlasmaApi for Plasma {
+    fn run(&self, mode: Mode, input: &ScriptInput) -> Result<Report, PlasmaError> {
+        let script = build_script(mode, input)?;
         let reply = self
             .conn
             .call_method(
@@ -328,21 +441,12 @@ impl Plasma {
             .deserialize()
             .map_err(PlasmaError::Connection)?;
         let report = Report::parse(&output)?;
+        if report.master.is_none() {
+            // Until the planner handles a missing primary itself, this stays the "not ready yet"
+            // error the script used to throw.
+            return Err(PlasmaError::Script("no panel on screen 0 (primary)".into()));
+        }
         Ok(report)
-    }
-}
-
-impl PlasmaApi for Plasma {
-    fn status(&self) -> Result<Report, PlasmaError> {
-        self.run(Mode::Status)
-    }
-
-    fn sync(&self) -> Result<Report, PlasmaError> {
-        self.run(Mode::Sync)
-    }
-
-    fn prepare_reorder(&self) -> Result<Report, PlasmaError> {
-        self.run(Mode::PrepareReorder)
     }
 }
 
@@ -353,12 +457,98 @@ mod tests {
     const LIVE: &str = include_str!("../tests/fixtures/status_live.json");
     const MIXED: &str = include_str!("../tests/fixtures/sync_mixed.json");
     const MINIMAL: &str = include_str!("../tests/fixtures/status_minimal.json");
+    /// Output of `scripts/status.sh` from a live session (script v2: config, canon, fp, primary).
+    const LIVE_V2: &str = include_str!("../tests/fixtures/status_v2_live.json");
+    /// Output of `scripts/mock_eval.js` on `mock_scenario.json`: covers launcher normalisation.
+    const SYNTHETIC_V2: &str = include_str!("../tests/fixtures/status_v2_synthetic.json");
 
     fn find<'a>(r: &'a Report, panel: u32, ty: &str) -> &'a WidgetResult {
         r.results
             .iter()
             .find(|w| w.panel == panel && w.widget_type.ends_with(ty))
             .expect("result present in fixture")
+    }
+
+    /// The Rust canonicalisation must reproduce what the script computed for every widget.
+    fn assert_canon_parity(json: &str) -> usize {
+        let r = Report::parse(json).expect("v2 fixture parses");
+        let mut checked = 0;
+        for w in &r.results {
+            let (Some(config), Some(canon), Some(fp)) = (&w.config, &w.canon, &w.fp) else {
+                assert!(w.config.is_none() && w.canon.is_none() && w.fp.is_none());
+                continue;
+            };
+            assert_eq!(
+                &config.canon(),
+                canon,
+                "canon of panel {} {}",
+                w.panel,
+                w.widget_type
+            );
+            assert_eq!(
+                &config.canon().fp(),
+                fp,
+                "fp of panel {} {}",
+                w.panel,
+                w.widget_type
+            );
+            checked += 1;
+        }
+        checked
+    }
+
+    #[test]
+    fn canon_and_fp_match_the_script_on_live_output() {
+        assert!(assert_canon_parity(LIVE_V2) >= 3);
+        let r = Report::parse(LIVE_V2).expect("parses");
+        assert_eq!(
+            r.primary.as_ref().map(|p| (p.panel, p.screen)),
+            Some((179, 0))
+        );
+    }
+
+    #[test]
+    fn canon_and_fp_match_the_script_on_synthetic_output() {
+        assert_eq!(assert_canon_parity(SYNTHETIC_V2), 5);
+        let r = Report::parse(SYNTHETIC_V2).expect("parses");
+        // Panel 20 spells its launchers differently (file://, prefix order, no iconData) but equals panel 10
+        let fp = |panel: u32, ty: &str| find(&r, panel, ty).fp.clone();
+        assert_ne!(fp(10, "icontasks"), None);
+        assert_eq!(fp(10, "icontasks"), fp(20, "icontasks"));
+        assert_ne!(fp(10, "icontasks"), fp(30, "icontasks"));
+        assert!(find(&r, 30, "systemtray").fp.is_none());
+    }
+
+    #[test]
+    fn no_screen_zero_panel_parses_with_null_master_and_primary() {
+        let json =
+            r#"{"mode":"status","plasma":"6.8.4","master":null,"primary":null,"results":[]}"#;
+        let r = Report::parse(json).expect("parses");
+        assert!(r.master.is_none() && r.primary.is_none());
+        assert!(r.panel_rows().is_empty());
+    }
+
+    #[test]
+    fn desired_is_built_from_the_master_widgets() {
+        let r = Report::parse(LIVE_V2).expect("parses");
+        let desired = r.desired_from_master();
+        let types: Vec<&str> = desired.keys().map(String::as_str).collect();
+        assert_eq!(
+            types,
+            ["org.kde.plasma.icontasks", "org.kde.plasma.systemtray"]
+        );
+        let master_icon = find(&r, 179, "icontasks");
+        assert_eq!(
+            desired.get("org.kde.plasma.icontasks"),
+            master_icon.config.as_ref()
+        );
+        // a report without configs (v1 output) yields an empty desired state
+        assert!(
+            Report::parse(LIVE)
+                .expect("parses")
+                .desired_from_master()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -372,7 +562,7 @@ mod tests {
     fn parses_live_status_output() {
         let r = Report::parse(LIVE).expect("live fixture parses");
         assert_eq!(r.mode, Mode::Status);
-        assert_eq!(r.master.panel, 179);
+        assert_eq!(r.master.as_ref().map(|m| m.panel), Some(179));
         assert_eq!(r.results.len(), 6);
         assert_eq!(find(&r, 179, "icontasks").status, Status::Master);
         assert_eq!(find(&r, 104, "icontasks").status, Status::InSync);
@@ -385,7 +575,7 @@ mod tests {
     fn parses_every_status_and_optional_field() {
         let r = Report::parse(MIXED).expect("mixed fixture parses");
         assert_eq!(r.mode, Mode::Sync);
-        assert_eq!(r.master.candidates, 2);
+        assert_eq!(r.master.as_ref().map(|m| m.candidates), Some(2));
 
         let reorder = find(&r, 104, "icontasks");
         assert_eq!(reorder.status, Status::Differs);
@@ -483,16 +673,85 @@ mod tests {
         assert!(rows[3].tray.is_none());
     }
 
+    fn build(mode: Mode, input: &ScriptInput) -> String {
+        build_script(mode, input).expect("serialises")
+    }
+
     #[test]
     fn script_starts_with_mode_line() {
-        let status = build_script(Mode::Status);
+        let none = ScriptInput::default();
+        let status = build(Mode::Status, &none);
         assert!(status.starts_with("var MODE = \"status\";\n"));
         assert!(status.ends_with(SYNC_JS));
-        let sync = build_script(Mode::Sync);
+        let sync = build(Mode::Sync, &none);
         assert!(sync.starts_with("var MODE = \"sync\";\n"));
         assert!(sync[sync.find('\n').unwrap_or(0) + 1..] == *SYNC_JS);
-        let prep = build_script(Mode::PrepareReorder);
+        let prep = build(Mode::PrepareReorder, &none);
         assert!(prep.starts_with("var MODE = \"prepare_reorder\";\n"));
+    }
+
+    fn one_desired(value: &str) -> Desired {
+        use crate::config::{Entry, Value};
+        let mut cfg = Config::default();
+        cfg.keys.push("k".into());
+        cfg.vals.insert(
+            "k".into(),
+            Entry {
+                list: false,
+                set: false,
+                v: Value::Scalar(value.into()),
+            },
+        );
+        Desired::from([("org.kde.plasma.icontasks".to_string(), cfg)])
+    }
+
+    #[test]
+    fn input_lines_follow_mode_in_fixed_order() {
+        let input = ScriptInput {
+            desired: Some(one_desired("v")),
+            expect: Some(BTreeMap::from([(7, "{}".to_string())])),
+            targets: Some(vec![104, 79]),
+        };
+        let script = build(Mode::Sync, &input);
+        let lines: Vec<&str> = script.lines().take(4).collect();
+        assert_eq!(lines[0], "var MODE = \"sync\";");
+        assert_eq!(
+            lines[1],
+            r#"var DESIRED = {"org.kde.plasma.icontasks":{"keys":["k"],"vals":{"k":{"list":false,"set":false,"v":"v"}}}};"#
+        );
+        assert_eq!(lines[2], r#"var EXPECT = {"7":"{}"};"#);
+        assert_eq!(lines[3], "var TARGETS = [104,79];");
+        assert!(script.ends_with(SYNC_JS));
+
+        let only_targets = ScriptInput {
+            targets: Some(Vec::new()),
+            ..ScriptInput::default()
+        };
+        let script = build(Mode::Status, &only_targets);
+        assert!(script.starts_with("var MODE = \"status\";\nvar TARGETS = [];\n"));
+        let prelude = &script[..script.len() - SYNC_JS.len()];
+        assert!(!prelude.contains("DESIRED") && !prelude.contains("EXPECT"));
+    }
+
+    #[test]
+    fn literals_escape_js_line_terminators_and_script_end() {
+        let tricky = "a\u{2028}b\u{2029}c</script>\"\\\n";
+        let literal = js_literal(&tricky).expect("serialises");
+        assert!(!literal.contains('\u{2028}') && !literal.contains('\u{2029}'));
+        assert!(!literal.contains("</"));
+        assert_eq!(literal, r#""a\u2028b\u2029c<\/script>\"\\\n""#);
+        // still valid JSON that reads back as the same string
+        let back: String = serde_json::from_str(&literal).expect("valid json");
+        assert_eq!(back, tricky);
+
+        let input = ScriptInput {
+            desired: Some(one_desired("x\u{2028}y")),
+            ..ScriptInput::default()
+        };
+        let script = build(Mode::Sync, &input);
+        let desired_line = script.lines().nth(1).unwrap_or_default();
+        assert!(desired_line.contains("x\\u2028y"));
+        assert!(!script.lines().take(2).any(|l| l.contains('\u{2028}')));
     }
 
     #[test]
@@ -542,9 +801,106 @@ mod tests {
             .status()
             .expect("status against plasmashell");
         assert_eq!(report.mode, Mode::Status);
-        assert_eq!(report.master.screen, 0);
+        assert_eq!(report.master.as_ref().map(|m| m.screen), Some(0));
         assert!(!report.panel_rows().is_empty());
         eprintln!("{report:#?}");
+    }
+
+    /// Needs a running plasmashell. Exercises DESIRED/EXPECT/TARGETS against the live panels
+    /// but only ever allows writes to panels that are NOT on screen 0, and only where nothing
+    /// is expected to change: the panels are already in sync, the wrong-fingerprint and
+    /// empty-targets runs carry a deliberately different desired state that must be refused.
+    /// If a guard failed, the bogus launcher would show up on the target panel; run `--sync`.
+    /// Run with `cargo test live_desired -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a live plasmashell session; writes (expected: none) to panels off screen 0"]
+    fn live_desired_write_guards() {
+        use crate::config::Value;
+        const ICON: &str = "org.kde.plasma.icontasks";
+        let plasma = Plasma::connect().expect("session bus");
+        let status = plasma.status().expect("status");
+        let desired = status.desired_from_master();
+        assert!(desired.contains_key(ICON));
+        let targets: Vec<u32> = status
+            .results
+            .iter()
+            .filter(|w| w.screen > 0)
+            .map(|w| w.panel)
+            .collect();
+        assert!(!targets.is_empty(), "needs a panel on another screen");
+        let target = *targets.first().expect("non-empty");
+        let target_widget = status
+            .results
+            .iter()
+            .find(|w| w.panel == target && w.widget_type == ICON)
+            .expect("icontasks on the target panel");
+        let fp_before = target_widget.fp.clone();
+        let widget_id = target_widget.widget.expect("widget id");
+
+        // 1. the real desired state, restricted to non-primary panels: already in sync, no writes
+        let input = ScriptInput {
+            desired: Some(desired.clone()),
+            targets: Some(targets.clone()),
+            ..ScriptInput::default()
+        };
+        let report = plasma.sync_with(&input).expect("sync with desired");
+        eprintln!("sync with real desired: {report:#?}");
+        assert!(report.primary.is_some());
+        assert!(
+            report
+                .results
+                .iter()
+                .all(|w| w.changed_keys.is_empty() && !w.stale),
+            "nothing may be written when the panels are in sync"
+        );
+        let screen0 = report.results.iter().filter(|w| w.screen == 0);
+        assert!(screen0.clone().count() > 0 && screen0.clone().all(|w| w.status == Status::InSync));
+
+        // 2. a different desired state with a wrong EXPECT: the widget must be refused as stale
+        let mut bogus = desired.clone();
+        if let Some(entry) = bogus
+            .get_mut(ICON)
+            .and_then(|c| c.vals.get_mut("launchers"))
+            && let Value::List(items) = &mut entry.v
+        {
+            items.push("applications:kdetaskbarsync-live-test.desktop".into());
+        } else {
+            panic!("launchers is a list");
+        }
+        let input = ScriptInput {
+            desired: Some(bogus.clone()),
+            expect: Some(BTreeMap::from([(widget_id, "{}".to_string())])),
+            targets: Some(vec![target]),
+        };
+        let report = plasma.sync_with(&input).expect("sync with stale expect");
+        let result = report
+            .results
+            .iter()
+            .find(|w| w.widget == Some(widget_id))
+            .expect("result for the target widget");
+        eprintln!("stale run result: {result:#?}");
+        assert!(result.stale, "wrong fp must be reported as stale");
+        assert!(result.changed_keys.is_empty());
+        assert_eq!(result.status, Status::Differs);
+
+        // 3. the same with no targets at all: reported, not written
+        let input = ScriptInput {
+            desired: Some(bogus),
+            targets: Some(Vec::new()),
+            ..ScriptInput::default()
+        };
+        let report = plasma.sync_with(&input).expect("sync with empty targets");
+        assert!(report.results.iter().all(|w| w.changed_keys.is_empty()));
+        assert!(report.results.iter().any(|w| w.not_targeted));
+
+        // the panel is unchanged
+        let after = plasma.status().expect("status");
+        let fp_after = after
+            .results
+            .iter()
+            .find(|w| w.widget == Some(widget_id))
+            .and_then(|w| w.fp.clone());
+        assert_eq!(fp_after, fp_before);
     }
 
     /// Needs only a session bus: a call to a missing service must classify as `NotRunning`.

@@ -18,7 +18,7 @@ const NOT_RUNNING: &str = "plasmashell is not running";
 /// Maps one widget result to a table cell. A panel without such a widget is `Missing`.
 pub fn cell_state(result: Option<&WidgetResult>) -> CellState {
     match result.map(|w| w.status) {
-        None | Some(Status::Missing) => CellState::Missing,
+        None | Some(Status::Missing | Status::NoBaseline) => CellState::Missing,
         Some(Status::Master) => CellState::Master,
         Some(Status::InSync) => CellState::InSync,
         Some(Status::Differs) => CellState::Differs,
@@ -149,10 +149,10 @@ impl ViewModel {
     pub fn view(&self, now: SystemTime) -> ViewState {
         let (master_label, rows) = match &self.report {
             Some(report) => (
-                format!(
-                    "Master: Panel {} · Screen {}",
-                    report.master.panel, report.master.screen
-                ),
+                match &report.master {
+                    Some(m) => format!("Master: Panel {} · Screen {}", m.panel, m.screen),
+                    None => "Master: –".to_string(),
+                },
                 rows(report),
             ),
             None => ("Master: –".to_string(), Vec::new()),

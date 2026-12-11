@@ -1,0 +1,412 @@
+{
+  "mode": "status",
+  "plasma": "6.8.4",
+  "master": {
+    "panel": 179,
+    "screen": 0,
+    "candidates": 1
+  },
+  "primary": {
+    "panel": 179,
+    "screen": 0
+  },
+  "results": [
+    {
+      "panel": 179,
+      "screen": 0,
+      "type": "org.kde.plasma.icontasks",
+      "widget": 182,
+      "status": "master",
+      "changedKeys": [],
+      "config": {
+        "keys": [
+          "indicateAudioStreams",
+          "launchers"
+        ],
+        "vals": {
+          "indicateAudioStreams": {
+            "list": false,
+            "set": false,
+            "v": "false"
+          },
+          "launchers": {
+            "list": true,
+            "set": false,
+            "v": [
+              "preferred://filemanager",
+              "applications:org.kde.konsole.desktop",
+              "preferred://browser",
+              "applications:google-chrome.desktop",
+              "applications:spotify-launcher.desktop",
+              "applications:discord.desktop",
+              "applications:com.microsoft.VSCode.desktop",
+              "applications:org.kde.plasma-systemmonitor.desktop"
+            ]
+          }
+        }
+      },
+      "canon": {
+        "indicateAudioStreams": [
+          "false"
+        ],
+        "launchers": [
+          "preferred://filemanager",
+          "applications:org.kde.konsole.desktop",
+          "preferred://browser",
+          "applications:google-chrome.desktop",
+          "applications:spotify-launcher.desktop",
+          "applications:discord.desktop",
+          "applications:com.microsoft.VSCode.desktop",
+          "applications:org.kde.plasma-systemmonitor.desktop"
+        ]
+      },
+      "fp": "{\"indicateAudioStreams\":[\"false\"],\"launchers\":[\"preferred://filemanager\",\"applications:org.kde.konsole.desktop\",\"preferred://browser\",\"applications:google-chrome.desktop\",\"applications:spotify-launcher.desktop\",\"applications:discord.desktop\",\"applications:com.microsoft.VSCode.desktop\",\"applications:org.kde.plasma-systemmonitor.desktop\"]}"
+    },
+    {
+      "panel": 179,
+      "screen": 0,
+      "type": "org.kde.plasma.systemtray",
+      "widget": 184,
+      "status": "master",
+      "changedKeys": [],
+      "config": {
+        "keys": [
+          "disabledStatusNotifiers",
+          "extraItems",
+          "hiddenItems",
+          "knownItems",
+          "shownItems"
+        ],
+        "vals": {
+          "disabledStatusNotifiers": {
+            "list": true,
+            "set": true,
+            "v": [
+              "indicator-solaar"
+            ]
+          },
+          "extraItems": {
+            "list": true,
+            "set": true,
+            "v": [
+              "org.kde.plasma.cameraindicator",
+              "org.kde.plasma.manage-inputmethod",
+              "org.kde.plasma.keyboardindicator",
+              "org.kde.plasma.weather",
+              "org.kde.kscreen",
+              "org.kde.plasma.dwellclicker",
+              "org.kde.plasma.networkmanagement",
+              "org.kde.plasma.volume",
+              "org.kde.plasma.bluetooth",
+              "org.kde.plasma.devicenotifier",
+              "org.kde.plasma.battery",
+              "org.kde.kdeconnect",
+              "org.kde.plasma.keyboardlayout",
+              "org.kde.plasma.mediacontroller",
+              "org.kde.plasma.clipboard",
+              "org.kde.plasma.brightness",
+              "org.kde.plasma.notifications"
+            ]
+          },
+          "hiddenItems": {
+            "list": true,
+            "set": true,
+            "v": [
+              "org.kde.plasma.bluetooth",
+              "org.kde.plasma.devicenotifier",
+              "org.kde.plasma.battery",
+              "org.kde.kdeconnect",
+              "org.kde.plasma.keyboardlayout",
+              "org.kde.plasma.mediacontroller",
+              "org.kde.plasma.clipboard",
+              "steam",
+              "openrgb",
+              "org.kde.plasma.notifications",
+              "obs"
+            ]
+          },
+          "knownItems": {
+            "list": true,
+            "set": true,
+            "v": [
+              "org.kde.kdeconnect",
+              "org.kde.plasma.bluetooth",
+              "org.kde.plasma.cameraindicator",
+              "org.kde.plasma.clipboard",
+              "org.kde.plasma.devicenotifier",
+              "org.kde.plasma.manage-inputmethod",
+              "org.kde.plasma.mediacontroller",
+              "org.kde.plasma.notifications",
+              "org.kde.plasma.keyboardindicator",
+              "org.kde.plasma.weather",
+              "org.kde.kscreen",
+              "org.kde.plasma.battery",
+              "org.kde.plasma.brightness",
+              "org.kde.plasma.dwellclicker",
+              "org.kde.plasma.keyboardlayout",
+              "org.kde.plasma.networkmanagement",
+              "org.kde.plasma.volume"
+            ]
+          },
+          "shownItems": {
+            "list": true,
+            "set": true,
+            "v": [
+              "org.kde.plasma.brightness"
+            ]
+          }
+        }
+      },
+      "canon": {
+        "disabledStatusNotifiers": [
+          "indicator-solaar"
+        ],
+        "extraItems": [
+          "org.kde.kdeconnect",
+          "org.kde.kscreen",
+          "org.kde.plasma.battery",
+          "org.kde.plasma.bluetooth",
+          "org.kde.plasma.brightness",
+          "org.kde.plasma.cameraindicator",
+          "org.kde.plasma.clipboard",
+          "org.kde.plasma.devicenotifier",
+          "org.kde.plasma.dwellclicker",
+          "org.kde.plasma.keyboardindicator",
+          "org.kde.plasma.keyboardlayout",
+          "org.kde.plasma.manage-inputmethod",
+          "org.kde.plasma.mediacontroller",
+          "org.kde.plasma.networkmanagement",
+          "org.kde.plasma.notifications",
+          "org.kde.plasma.volume",
+          "org.kde.plasma.weather"
+        ],
+        "hiddenItems": [
+          "obs",
+          "openrgb",
+          "org.kde.kdeconnect",
+          "org.kde.plasma.battery",
+          "org.kde.plasma.bluetooth",
+          "org.kde.plasma.clipboard",
+          "org.kde.plasma.devicenotifier",
+          "org.kde.plasma.keyboardlayout",
+          "org.kde.plasma.mediacontroller",
+          "org.kde.plasma.notifications",
+          "steam"
+        ],
+        "knownItems": [
+          "org.kde.kdeconnect",
+          "org.kde.kscreen",
+          "org.kde.plasma.battery",
+          "org.kde.plasma.bluetooth",
+          "org.kde.plasma.brightness",
+          "org.kde.plasma.cameraindicator",
+          "org.kde.plasma.clipboard",
+          "org.kde.plasma.devicenotifier",
+          "org.kde.plasma.dwellclicker",
+          "org.kde.plasma.keyboardindicator",
+          "org.kde.plasma.keyboardlayout",
+          "org.kde.plasma.manage-inputmethod",
+          "org.kde.plasma.mediacontroller",
+          "org.kde.plasma.networkmanagement",
+          "org.kde.plasma.notifications",
+          "org.kde.plasma.volume",
+          "org.kde.plasma.weather"
+        ],
+        "shownItems": [
+          "org.kde.plasma.brightness"
+        ]
+      },
+      "fp": "{\"disabledStatusNotifiers\":[\"indicator-solaar\"],\"extraItems\":[\"org.kde.kdeconnect\",\"org.kde.kscreen\",\"org.kde.plasma.battery\",\"org.kde.plasma.bluetooth\",\"org.kde.plasma.brightness\",\"org.kde.plasma.cameraindicator\",\"org.kde.plasma.clipboard\",\"org.kde.plasma.devicenotifier\",\"org.kde.plasma.dwellclicker\",\"org.kde.plasma.keyboardindicator\",\"org.kde.plasma.keyboardlayout\",\"org.kde.plasma.manage-inputmethod\",\"org.kde.plasma.mediacontroller\",\"org.kde.plasma.networkmanagement\",\"org.kde.plasma.notifications\",\"org.kde.plasma.volume\",\"org.kde.plasma.weather\"],\"hiddenItems\":[\"obs\",\"openrgb\",\"org.kde.kdeconnect\",\"org.kde.plasma.battery\",\"org.kde.plasma.bluetooth\",\"org.kde.plasma.clipboard\",\"org.kde.plasma.devicenotifier\",\"org.kde.plasma.keyboardlayout\",\"org.kde.plasma.mediacontroller\",\"org.kde.plasma.notifications\",\"steam\"],\"knownItems\":[\"org.kde.kdeconnect\",\"org.kde.kscreen\",\"org.kde.plasma.battery\",\"org.kde.plasma.bluetooth\",\"org.kde.plasma.brightness\",\"org.kde.plasma.cameraindicator\",\"org.kde.plasma.clipboard\",\"org.kde.plasma.devicenotifier\",\"org.kde.plasma.dwellclicker\",\"org.kde.plasma.keyboardindicator\",\"org.kde.plasma.keyboardlayout\",\"org.kde.plasma.manage-inputmethod\",\"org.kde.plasma.mediacontroller\",\"org.kde.plasma.networkmanagement\",\"org.kde.plasma.notifications\",\"org.kde.plasma.volume\",\"org.kde.plasma.weather\"],\"shownItems\":[\"org.kde.plasma.brightness\"]}"
+    },
+    {
+      "panel": 104,
+      "screen": 1,
+      "type": "org.kde.plasma.icontasks",
+      "widget": 107,
+      "status": "differs",
+      "changedKeys": [],
+      "diffKeys": [
+        "separateLaunchers",
+        "showOnlyMinimized",
+        "sortingStrategy"
+      ],
+      "unresolvedKeys": [
+        "separateLaunchers",
+        "showOnlyMinimized",
+        "sortingStrategy"
+      ],
+      "config": {
+        "keys": [
+          "groupingAppIdBlacklist",
+          "indicateAudioStreams",
+          "launchers",
+          "separateLaunchers",
+          "showOnlyMinimized",
+          "showToolTips",
+          "sortingStrategy"
+        ],
+        "vals": {
+          "groupingAppIdBlacklist": {
+            "list": true,
+            "set": false,
+            "v": []
+          },
+          "indicateAudioStreams": {
+            "list": false,
+            "set": false,
+            "v": "false"
+          },
+          "launchers": {
+            "list": true,
+            "set": false,
+            "v": [
+              "preferred://filemanager",
+              "applications:org.kde.konsole.desktop",
+              "preferred://browser",
+              "applications:google-chrome.desktop",
+              "applications:spotify-launcher.desktop",
+              "applications:discord.desktop",
+              "applications:com.microsoft.VSCode.desktop",
+              "applications:org.kde.plasma-systemmonitor.desktop"
+            ]
+          },
+          "separateLaunchers": {
+            "list": false,
+            "set": false,
+            "v": "true"
+          },
+          "showOnlyMinimized": {
+            "list": false,
+            "set": false,
+            "v": "false"
+          },
+          "showToolTips": {
+            "list": false,
+            "set": false,
+            "v": ""
+          },
+          "sortingStrategy": {
+            "list": false,
+            "set": false,
+            "v": "1"
+          }
+        }
+      },
+      "canon": {
+        "indicateAudioStreams": [
+          "false"
+        ],
+        "launchers": [
+          "preferred://filemanager",
+          "applications:org.kde.konsole.desktop",
+          "preferred://browser",
+          "applications:google-chrome.desktop",
+          "applications:spotify-launcher.desktop",
+          "applications:discord.desktop",
+          "applications:com.microsoft.VSCode.desktop",
+          "applications:org.kde.plasma-systemmonitor.desktop"
+        ],
+        "separateLaunchers": [
+          "true"
+        ],
+        "showOnlyMinimized": [
+          "false"
+        ],
+        "sortingStrategy": [
+          "1"
+        ]
+      },
+      "fp": "{\"indicateAudioStreams\":[\"false\"],\"launchers\":[\"preferred://filemanager\",\"applications:org.kde.konsole.desktop\",\"preferred://browser\",\"applications:google-chrome.desktop\",\"applications:spotify-launcher.desktop\",\"applications:discord.desktop\",\"applications:com.microsoft.VSCode.desktop\",\"applications:org.kde.plasma-systemmonitor.desktop\"],\"separateLaunchers\":[\"true\"],\"showOnlyMinimized\":[\"false\"],\"sortingStrategy\":[\"1\"]}"
+    },
+    {
+      "panel": 104,
+      "screen": 1,
+      "type": "org.kde.plasma.systemtray",
+      "widget": null,
+      "status": "missing",
+      "changedKeys": []
+    },
+    {
+      "panel": 79,
+      "screen": 2,
+      "type": "org.kde.plasma.icontasks",
+      "widget": 82,
+      "status": "differs",
+      "changedKeys": [],
+      "diffKeys": [
+        "showOnlyMinimized"
+      ],
+      "unresolvedKeys": [
+        "showOnlyMinimized"
+      ],
+      "config": {
+        "keys": [
+          "groupingAppIdBlacklist",
+          "indicateAudioStreams",
+          "launchers",
+          "showOnlyMinimized"
+        ],
+        "vals": {
+          "groupingAppIdBlacklist": {
+            "list": true,
+            "set": false,
+            "v": []
+          },
+          "indicateAudioStreams": {
+            "list": false,
+            "set": false,
+            "v": "false"
+          },
+          "launchers": {
+            "list": true,
+            "set": false,
+            "v": [
+              "preferred://filemanager",
+              "applications:org.kde.konsole.desktop",
+              "preferred://browser",
+              "applications:google-chrome.desktop",
+              "applications:spotify-launcher.desktop",
+              "applications:discord.desktop",
+              "applications:com.microsoft.VSCode.desktop",
+              "applications:org.kde.plasma-systemmonitor.desktop"
+            ]
+          },
+          "showOnlyMinimized": {
+            "list": false,
+            "set": false,
+            "v": "false"
+          }
+        }
+      },
+      "canon": {
+        "indicateAudioStreams": [
+          "false"
+        ],
+        "launchers": [
+          "preferred://filemanager",
+          "applications:org.kde.konsole.desktop",
+          "preferred://browser",
+          "applications:google-chrome.desktop",
+          "applications:spotify-launcher.desktop",
+          "applications:discord.desktop",
+          "applications:com.microsoft.VSCode.desktop",
+          "applications:org.kde.plasma-systemmonitor.desktop"
+        ],
+        "showOnlyMinimized": [
+          "false"
+        ]
+      },
+      "fp": "{\"indicateAudioStreams\":[\"false\"],\"launchers\":[\"preferred://filemanager\",\"applications:org.kde.konsole.desktop\",\"preferred://browser\",\"applications:google-chrome.desktop\",\"applications:spotify-launcher.desktop\",\"applications:discord.desktop\",\"applications:com.microsoft.VSCode.desktop\",\"applications:org.kde.plasma-systemmonitor.desktop\"],\"showOnlyMinimized\":[\"false\"]}"
+    },
+    {
+      "panel": 79,
+      "screen": 2,
+      "type": "org.kde.plasma.systemtray",
+      "widget": null,
+      "status": "missing",
+      "changedKeys": []
+    }
+  ],
+  "skipped": [],
+  "errors": []
+}
