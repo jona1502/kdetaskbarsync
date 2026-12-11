@@ -420,7 +420,6 @@ pub trait PlasmaApi {
 
     /// Read-only and cheap: the fingerprint of every participant widget. Used to notice
     /// changes without paying for a full status.
-    #[allow(dead_code)] // polled by the worker in a later commit
     fn fingerprints(&self) -> Result<FpReport, PlasmaError>;
 }
 

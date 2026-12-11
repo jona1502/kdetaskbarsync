@@ -4,6 +4,7 @@
 //! The UI and the tray never call Plasma themselves. They send messages into the worker's
 //! channel and render the events they get back, so everything here works without a GUI.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -84,6 +85,14 @@ const MAX_STUCK_SYNCS: u32 = 3;
 /// status it was planned on (compare-and-swap miss).
 const MAX_STALE_RETRIES: u32 = 2;
 
+/// The poll interval is stretched so that the fingerprint calls take about 2 % of the time
+/// (`interval >= DUTY_FACTOR * duration of the last call`): the script runs on the GUI thread
+/// of plasmashell.
+const DUTY_FACTOR: u32 = 50;
+
+/// The duty-cap stretch never goes beyond this, so one slow call cannot stall polling for good.
+const MAX_STRETCH: Duration = Duration::from_secs(10);
+
 /// Entries of `recently_written` older than this are dropped.
 const RECENT_KEEP: Duration = Duration::from_secs(60);
 
@@ -142,6 +151,27 @@ pub fn sync_once<P: PlasmaApi>(api: &P) -> Result<Report, PlasmaError> {
     let input = input_for(&api.status()?);
     api.sync_with(&input)?;
     api.status()
+}
+
+/// How long the worker waits for a message before it polls: the configured interval, stretched
+/// by the duty cap. `None` if polling is off.
+fn effective_poll(poll_ms: u32, last_fp: Duration) -> Option<Duration> {
+    if poll_ms == 0 {
+        return None;
+    }
+    let stretched = (last_fp * DUTY_FACTOR).min(MAX_STRETCH);
+    Some(Duration::from_millis(u64::from(poll_ms)).max(stretched))
+}
+
+/// Widget id to fingerprint of every widget a report carries one for (what `fingerprints()`
+/// returns for the same state).
+fn seen_in(report: &Report) -> HashMap<u32, String> {
+    report
+        .results
+        .iter()
+        .filter(|w| w.screen >= 0)
+        .filter_map(|w| Some((w.widget?, w.fp.clone()?)))
+        .collect()
 }
 
 /// True if the plan for this type writes to Plasma.
@@ -235,6 +265,10 @@ struct Worker<P, C> {
     save_snapshot: SaveSnapshotFn,
     /// Widgets we wrote and when: their new config is an echo, not a user change.
     recently_written: HashMap<u32, Instant>,
+    /// Fingerprint of every widget as of the last completed check; what the poll compares to.
+    last_seen: HashMap<u32, String>,
+    /// How long the last fingerprint call took (for the duty cap).
+    last_fp: Duration,
     emit: Box<dyn Fn(AppEvent)>,
     timing: Timing,
     /// Index into the backoff table; reset by every successful call.
@@ -270,6 +304,8 @@ where
             snapshot: persist.snapshot,
             save_snapshot: persist.save_snapshot,
             recently_written: HashMap::new(),
+            last_seen: HashMap::new(),
+            last_fp: Duration::ZERO,
             emit: Box::new(emit),
             timing,
             attempt: 0,
@@ -295,9 +331,21 @@ where
         loop {
             let msg = match self.pending.pop_front() {
                 Some(m) => m,
-                None => match self.rx.recv() {
-                    Ok(m) => m,
-                    Err(_) => return,
+                None => match self.next_tick() {
+                    Some(interval) => match self.rx.recv_timeout(interval) {
+                        Ok(m) => m,
+                        Err(RecvTimeoutError::Timeout) => {
+                            if let Err(Stop::Shutdown) = self.tick() {
+                                return;
+                            }
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    },
+                    None => match self.rx.recv() {
+                        Ok(m) => m,
+                        Err(_) => return,
+                    },
                 },
             };
             if let Err(Stop::Shutdown) = self.handle(msg) {
@@ -309,8 +357,14 @@ where
     fn handle(&mut self, msg: Msg) -> Res<()> {
         match msg {
             Msg::ConfigChanged => {
-                let auto = self.state.auto_sync;
-                self.check(auto)
+                // Plasma also saves for reasons that change nothing we watch (and echoes our
+                // own writes): only a changed fingerprint is worth a status call.
+                if self.fingerprints_changed()?.is_some() {
+                    let auto = self.state.auto_sync;
+                    self.check(auto)
+                } else {
+                    Ok(())
+                }
             }
             Msg::SyncNow => {
                 self.stuck_syncs = 0;
@@ -346,6 +400,60 @@ where
                 }
             }
             Msg::Shutdown => Err(Stop::Shutdown),
+        }
+    }
+
+    /// True if the poll tick is active: auto-sync is on, polling is not disabled and Plasma
+    /// is connected (while it is not, the backoff in `call` does the waiting).
+    fn pollable(&self) -> bool {
+        self.state.auto_sync && self.state.poll_ms > 0 && self.api.is_some() && self.ever_connected
+    }
+
+    /// How long to wait for a message before polling; `None` waits for ever.
+    fn next_tick(&self) -> Option<Duration> {
+        if self.pollable() {
+            effective_poll(self.state.poll_ms, self.last_fp)
+        } else {
+            None
+        }
+    }
+
+    /// Reads the fingerprints and compares them with `last_seen`: `Some(fingerprints)` if a
+    /// widget changed, appeared or vanished.
+    fn fingerprints_changed(&mut self) -> Res<Option<HashMap<u32, String>>> {
+        let took = Cell::new(Duration::ZERO);
+        let report = self.call(|p| {
+            let started = Instant::now();
+            let result = p.fingerprints();
+            took.set(started.elapsed());
+            result
+        })?;
+        self.last_fp = took.get();
+        let seen: HashMap<u32, String> = report
+            .results
+            .into_iter()
+            .map(|e| (e.widget, e.fp))
+            .collect();
+        Ok((seen != self.last_seen).then_some(seen))
+    }
+
+    /// The poll tick: a cheap fingerprint read, and the full check only if something changed.
+    fn tick(&mut self) -> Res<()> {
+        if !self.pollable() {
+            return Ok(());
+        }
+        let seen = match self.fingerprints_changed() {
+            Ok(Some(seen)) => seen,
+            Ok(None) | Err(Stop::Failed) => return Ok(()),
+            Err(stop) => return Err(stop),
+        };
+        match self.check(true) {
+            Err(Stop::Failed) => {
+                // Do not retry the same broken state at every tick; wait for the next change.
+                self.last_seen = seen;
+                Ok(())
+            }
+            other => other,
         }
     }
 
@@ -566,7 +674,9 @@ where
         }
     }
 
-    fn emit_status(&self, report: Report) {
+    /// Emits the status of a finished check and remembers the fingerprints it saw.
+    fn emit_status(&mut self, report: Report) {
+        self.last_seen = seen_in(&report);
         (self.emit)(AppEvent::Status {
             report,
             last_sync: self.last_sync,
@@ -817,6 +927,8 @@ mod tests {
         stuck: bool,
         /// Errors returned by the next calls, in order.
         fail_next: VecDeque<PlasmaError>,
+        /// Errors returned by the next status calls only, in order.
+        fail_status: VecDeque<PlasmaError>,
         /// Errors returned by the next connection attempts, in order.
         connect_fail: VecDeque<PlasmaError>,
         connects: u32,
@@ -962,6 +1074,9 @@ mod tests {
     impl Fake {
         fn status_impl(&self, input: &ScriptInput) -> Result<Report, PlasmaError> {
             self.enter("status")?;
+            if let Some(e) = self.0.borrow_mut().fail_status.pop_front() {
+                return Err(e);
+            }
             let sim = self.0.borrow();
             let mut results = Vec::new();
             for w in sim.widgets.iter().filter(|w| w.screen >= 0) {
@@ -1278,6 +1393,10 @@ mod tests {
 
         fn send(&mut self, msg: Msg) {
             assert!(self.rig.worker.handle(msg).is_ok());
+        }
+
+        fn tick(&mut self) {
+            assert!(self.rig.worker.tick().is_ok());
         }
 
         fn events(&self) -> Vec<AppEvent> {
@@ -1761,6 +1880,199 @@ mod tests {
         assert_eq!(sim.launchers(104), strs(&BASE_L));
     }
 
+    // ---- poll tick and fingerprint gate ----
+
+    fn polling(sim: &Fake) -> Steps {
+        let mut opts = Opts::new(true);
+        opts.poll_ms = 750;
+        Steps::started(sim.clone(), opts)
+    }
+
+    #[test]
+    fn poll_with_unchanged_fingerprints_makes_no_status_call() {
+        let sim = Fake::with_world(world());
+        let mut steps = polling(&sim);
+        let statuses_before = sim.count("status");
+        assert_eq!(sim.count("fp"), 0);
+        steps.tick();
+        steps.tick();
+        assert_eq!(sim.count("fp"), 2);
+        assert_eq!(sim.count("status"), statuses_before);
+        assert_eq!(sim.count("sync"), 0);
+        assert_eq!(statuses(&steps.events()).len(), 1);
+    }
+
+    #[test]
+    fn poll_with_a_changed_fingerprint_checks_and_syncs() {
+        let sim = Fake::with_world(world());
+        let mut steps = polling(&sim);
+        let statuses_before = sim.count("status");
+        pin(&sim, 79, "applications:new.desktop");
+        steps.tick();
+        assert_eq!(sim.count("fp"), 1);
+        assert!(sim.count("status") > statuses_before);
+        assert_eq!(sim.count("sync"), 1);
+        assert!(sim.is_uniform(TASKS));
+        assert_eq!(sources(&steps.events()), [Some((79, 2))]);
+        // the next tick sees the state we left behind and stays quiet
+        let statuses_after = sim.count("status");
+        steps.tick();
+        assert_eq!(sim.count("status"), statuses_after);
+        assert_eq!(sim.count("sync"), 1);
+    }
+
+    #[test]
+    fn a_new_or_vanished_widget_counts_as_a_change() {
+        let sim = Fake::with_world(world());
+        let mut steps = polling(&sim);
+        let removed = sim.0.borrow_mut().widgets.pop().expect("a widget");
+        steps.tick();
+        assert_eq!(
+            sim.count("status"),
+            2,
+            "the vanished widget triggers a check"
+        );
+        sim.0.borrow_mut().widgets.push(removed);
+        steps.tick();
+        assert_eq!(sim.count("status"), 3, "and so does its return");
+    }
+
+    #[test]
+    fn config_events_go_through_the_fingerprint_gate() {
+        let sim = Fake::with_world(world());
+        let mut steps = polling(&sim);
+        let statuses_before = sim.count("status");
+        // plasmashell saved something unrelated: nothing we watch changed
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("fp"), 1);
+        assert_eq!(sim.count("status"), statuses_before);
+        // a real change passes the gate
+        pin(&sim, 104, "applications:new.desktop");
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("sync"), 1);
+        // the echo of our own write does not
+        let statuses_after = sim.count("status");
+        steps.send(Msg::ConfigChanged);
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("status"), statuses_after);
+        assert_eq!(sim.count("sync"), 1);
+    }
+
+    #[test]
+    fn the_gate_is_also_used_while_auto_sync_is_off() {
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(false));
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("status"), 1, "nothing changed, no status");
+        pin(&sim, 104, "applications:new.desktop");
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("status"), 2);
+        assert_eq!(sim.count("sync"), 0);
+    }
+
+    #[test]
+    fn ticks_are_skipped_when_polling_makes_no_sense() {
+        // poll_ms 0: off
+        let sim = Fake::with_world(world());
+        let mut steps = Steps::started(sim.clone(), Opts::new(true));
+        assert_eq!(steps.rig.worker.next_tick(), None);
+        steps.tick();
+        // auto-sync off
+        let sim2 = Fake::with_world(world());
+        let mut opts = Opts::new(false);
+        opts.poll_ms = 750;
+        let mut steps2 = Steps::started(sim2.clone(), opts);
+        assert_eq!(steps2.rig.worker.next_tick(), None);
+        steps2.tick();
+        // not connected yet
+        let sim3 = Fake::with_world(world());
+        let mut opts = Opts::new(true);
+        opts.poll_ms = 750;
+        let mut steps3 = Steps::new(sim3.clone(), opts);
+        assert_eq!(steps3.rig.worker.next_tick(), None);
+        steps3.tick();
+        assert_eq!(sim.count("fp") + sim2.count("fp") + sim3.count("fp"), 0);
+        assert_eq!(sim3.count("status"), 0);
+        // connected, auto-sync on, polling on
+        let sim4 = Fake::with_world(world());
+        let steps4 = polling(&sim4);
+        assert_eq!(
+            steps4.rig.worker.next_tick(),
+            Some(Duration::from_millis(750))
+        );
+    }
+
+    #[test]
+    fn no_tick_runs_while_the_worker_waits_for_plasma() {
+        // the status fails twice at start; the worker sits in its backoff and must not poll
+        let sim = Fake::with_world(world());
+        sim.0.borrow_mut().fail_next = [PlasmaError::NotRunning, PlasmaError::NotRunning].into();
+        let mut opts = Opts::new(true);
+        opts.poll_ms = 750;
+        opts.stop_after_statuses = Some(1);
+        go(&sim, opts, &[]);
+        assert_eq!(sim.count("fp"), 0);
+        assert_eq!(sim.count("status"), 3);
+    }
+
+    #[test]
+    fn the_duty_cap_stretches_the_interval() {
+        let ms = Duration::from_millis;
+        assert_eq!(effective_poll(0, ms(5)), None);
+        assert_eq!(effective_poll(750, ms(5)), Some(ms(750)));
+        assert_eq!(
+            effective_poll(750, ms(15)),
+            Some(ms(750)),
+            "15 ms * 50 = 750 ms"
+        );
+        assert_eq!(effective_poll(750, ms(40)), Some(ms(2000)));
+        assert_eq!(effective_poll(200, ms(4)), Some(ms(200)));
+        assert_eq!(
+            effective_poll(750, Duration::from_secs(5)),
+            Some(MAX_STRETCH),
+            "one very slow call does not stall polling for good"
+        );
+        assert_eq!(effective_poll(20_000, ms(1)), Some(ms(20_000)));
+
+        let sim = Fake::with_world(world());
+        let mut steps = polling(&sim);
+        steps.rig.worker.last_fp = ms(100);
+        assert_eq!(steps.rig.worker.next_tick(), Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn the_fingerprint_duration_is_measured_per_call() {
+        let sim = Fake::with_world(world());
+        let mut steps = polling(&sim);
+        steps.rig.worker.last_fp = Duration::from_secs(1);
+        steps.tick();
+        assert!(steps.rig.worker.last_fp < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_failing_check_is_not_retried_at_every_tick() {
+        let sim = Fake::with_world(world());
+        let mut steps = polling(&sim);
+        pin(&sim, 104, "applications:new.desktop");
+        let parse_err = Report::parse("x").expect_err("invalid json");
+        sim.0.borrow_mut().fail_status = [parse_err].into();
+        steps.tick();
+        let after_failure = sim.count("status");
+        assert_eq!(after_failure, 2, "the check failed");
+        steps.tick();
+        steps.tick();
+        assert_eq!(
+            sim.count("status"),
+            after_failure,
+            "waits for the next change"
+        );
+        assert_eq!(sim.count("sync"), 0);
+        // a new change is looked at again
+        pin(&sim, 104, "applications:other.desktop");
+        steps.tick();
+        assert_eq!(sim.count("sync"), 1);
+    }
+
     // ---- robustness ----
 
     #[test]
@@ -1831,21 +2143,30 @@ mod tests {
 
     #[test]
     fn gives_up_on_a_sync_that_never_converges() {
-        let sim = Fake::with_world(world());
-        sim.0.borrow_mut().stuck = true;
-        pin(&sim, 104, "applications:new.desktop");
-        let events = vec![Msg::ConfigChanged; 6];
-        let out = run(&sim, true, &events);
+        // every round the user changes something else, so the gate lets each check through
+        let stuck_world = || {
+            let sim = Fake::with_world(world());
+            sim.0.borrow_mut().stuck = true;
+            sim
+        };
+        let rounds = |sim: &Fake, steps: &mut Steps, n: usize| {
+            for i in 0..n {
+                pin(sim, 104, &format!("applications:p{i}.desktop"));
+                steps.send(Msg::ConfigChanged);
+            }
+        };
+        let sim = stuck_world();
+        let mut steps = Steps::started(sim.clone(), Opts::new(true));
+        rounds(&sim, &mut steps, 6);
         assert_eq!(sim.count("sync"), MAX_STUCK_SYNCS as usize);
-        assert!(out.errors().iter().any(|e| e.contains("does not converge")));
+        assert!(
+            errors(&steps.events())
+                .iter()
+                .any(|e| e.contains("does not converge"))
+        );
 
         // an explicit "sync now" still tries again
-        let sim = Fake::with_world(world());
-        sim.0.borrow_mut().stuck = true;
-        pin(&sim, 104, "applications:new.desktop");
-        let mut events = vec![Msg::ConfigChanged; 4];
-        events.push(Msg::SyncNow);
-        run(&sim, true, &events);
+        steps.send(Msg::SyncNow);
         assert_eq!(sim.count("sync"), MAX_STUCK_SYNCS as usize + 1);
     }
 
