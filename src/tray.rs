@@ -202,7 +202,6 @@ impl TrayHandle {
     }
 
     /// Shows or hides the update entry (`Some(tag)` of a newer, not ignored release).
-    #[allow(dead_code)] // wired up by the update UI
     pub fn set_update(&self, tag: Option<&str>) {
         let tag = tag.map(str::to_owned);
         self.handle.update(move |tray| tray.update_tag = tag);

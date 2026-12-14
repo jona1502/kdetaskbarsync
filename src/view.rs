@@ -194,26 +194,22 @@ impl ViewModel {
     }
 
     /// Records the state of the "Auf Updates prüfen" switch.
-    #[allow(dead_code)] // wired up by the update UI
     pub fn set_update_check(&mut self, on: bool) {
         self.update_check = on;
     }
 
     /// Takes over what the update checker currently knows.
-    #[allow(dead_code)] // wired up by the update UI
     pub fn set_update(&mut self, status: &UpdateStatus, installed: &str, method: InstallMethod) {
         self.update = update_view(status, installed, method);
         self.update_tag = available_tag(status).map(str::to_owned);
     }
 
     /// Sets or clears the failure of an update action; it replaces the status line.
-    #[allow(dead_code)] // wired up by the update UI
     pub fn set_update_error(&mut self, error: Option<String>) {
         self.update_error = error;
     }
 
     /// Tag of the newer, not ignored release, if any.
-    #[allow(dead_code)] // wired up by the update UI
     pub fn update_tag(&self) -> Option<&str> {
         self.update_tag.as_deref()
     }

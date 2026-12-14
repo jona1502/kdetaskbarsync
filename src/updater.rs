@@ -125,7 +125,6 @@ pub struct Settings {
     pub last_check: u64,
 }
 
-#[allow(dead_code)] // used by the update UI (next task)
 enum Cmd {
     CheckNow,
     SetEnabled(bool),
@@ -148,14 +147,12 @@ fn unix_now() -> u64 {
 
 /// Handle to the checker thread. Cheap to clone. The thread ends when [`UpdateHandle::stop`]
 /// is called or the last handle is dropped, so it never blocks the app exit.
-#[allow(dead_code)] // used by the update UI (next task)
 #[derive(Clone)]
 pub struct UpdateHandle {
     tx: Sender<Cmd>,
     status: SharedStatus,
 }
 
-#[allow(dead_code)] // used by the update UI (next task)
 impl UpdateHandle {
     /// The latest status. Never blocks for long.
     pub fn status(&self) -> UpdateStatus {

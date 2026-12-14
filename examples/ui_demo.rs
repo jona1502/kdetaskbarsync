@@ -121,6 +121,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 UiCommand::SetAutoSync(on) => auto_sync = on,
                 UiCommand::SetSourceMode(mode) => source_any = mode == SourceMode::Any,
                 UiCommand::SetAutostart(on) => autostart = on,
+                UiCommand::SetUpdateCheck(_)
+                | UiCommand::CheckForUpdates
+                | UiCommand::OpenRelease
+                | UiCommand::IgnoreRelease => {}
                 UiCommand::ShowWindow => {
                     let _ = controller.show();
                 }

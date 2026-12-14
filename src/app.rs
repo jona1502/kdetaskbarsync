@@ -34,10 +34,8 @@ pub enum Msg {
     /// worker owns the state file, so the checker thread never writes it itself.
     SetLastCheck(u64),
     /// Switch the automatic update check on or off (persisted).
-    #[allow(dead_code)] // wired up by the update UI
     SetUpdateCheck(bool),
     /// Set or clear the release tag the user ignores (persisted).
-    #[allow(dead_code)] // wired up by the update UI
     SetIgnoredVersion(Option<String>),
     /// Stop the worker.
     Shutdown,

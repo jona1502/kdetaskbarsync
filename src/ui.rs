@@ -79,6 +79,14 @@ pub enum UiCommand {
     SetAutoSync(bool),
     SetSourceMode(SourceMode),
     SetAutostart(bool),
+    /// Switch the automatic update check on or off.
+    SetUpdateCheck(bool),
+    /// Look for a new release now. The result shows up in the window.
+    CheckForUpdates,
+    /// Open the page of the available release (read from the checker, not carried here).
+    OpenRelease,
+    /// Ignore the available release.
+    IgnoreRelease,
     Quit,
     /// Show (and raise) the main window.
     ShowWindow,
@@ -127,8 +135,24 @@ impl Ui {
             };
             let _ = tx.send(UiCommand::SetSourceMode(mode).into());
         });
+        let tx = commands.clone();
         window.on_autostart_toggled(move |on| {
-            let _ = commands.send(UiCommand::SetAutostart(on).into());
+            let _ = tx.send(UiCommand::SetAutostart(on).into());
+        });
+        let tx = commands.clone();
+        window.on_update_check_toggled(move |on| {
+            let _ = tx.send(UiCommand::SetUpdateCheck(on).into());
+        });
+        let tx = commands.clone();
+        window.on_check_updates(move || {
+            let _ = tx.send(UiCommand::CheckForUpdates.into());
+        });
+        let tx = commands.clone();
+        window.on_open_release(move || {
+            let _ = tx.send(UiCommand::OpenRelease.into());
+        });
+        window.on_ignore_release(move || {
+            let _ = commands.send(UiCommand::IgnoreRelease.into());
         });
 
         Ok(Self { window })
