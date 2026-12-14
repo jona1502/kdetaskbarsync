@@ -11,7 +11,8 @@
 // Pure reorders of "launchers" (same entries, other order) are applied live in "sync" (see liveReorder).
 // NESTED_TYPES (systemmonitor) keep their config in nested groups. They are read recursively from the applet's root group into flat keys
 // "Group/Subgroup|key" (root keys: "|key"); values are always plain strings (see readNested). Written per group, see writeNested.
-// Every widget result also carries "config" (typed [General] map), "canon" (canonical comparison form) and "fp" (fingerprint of canon).
+// Every widget result carries "instance" (ordinal among the widgets of its type on its panel, by layout position, see instanceOrdinals),
+// "config" (typed [General] map), "canon" (canonical comparison form) and "fp" (fingerprint of canon).
 // Prints exactly one JSON object.  Wrapped in an IIFE so nothing leaks into plasmashell's global scope.
 (function () {
     var mode = (typeof MODE === "undefined") ? "status" : MODE;
@@ -304,6 +305,28 @@
     // plasmashell may answer before its panels exist: the caller treats this error as "not ready yet"
     if (ps.length === 0) throw new Error("no panels (plasmashell not ready)");
 
+    // Instance ordinal of every widget of a panel: 0-based position among the widgets of the same type, ordered by layout position
+    // (w.index; p.widgets() is ordered by id instead). Widgets without a valid index (-1, just added) come after the others, by id.
+    function instanceOrdinals(p) {
+        var all = p.widgets(), byType = {}, out = {}, i;
+        for (i = 0; i < all.length; i++) {
+            var idx = -1;
+            try { idx = Number(all[i].index); } catch (e) { idx = -1; }
+            if (!(idx >= 0)) idx = -1;
+            var t = all[i].type;
+            if (!hasOwn(byType, t)) byType[t] = [];
+            byType[t].push({ id: all[i].id, index: idx });
+        }
+        for (var t2 in byType) if (hasOwn(byType, t2)) {
+            byType[t2].sort(function (a, b) {
+                if ((a.index >= 0) !== (b.index >= 0)) return a.index >= 0 ? -1 : 1;
+                return (a.index - b.index) || (a.id - b.id);
+            });
+            for (i = 0; i < byType[t2].length; i++) out[String(byType[t2][i].id)] = i;
+        }
+        return out;
+    }
+
     // Lean read-only mode for polling: {panel, screen, type, widget, fp} of every participant widget (screen >= 0, watched types).
     // fp comes from the same fingerprint() as the "fp" of a status result, so the values are directly comparable.
     if (mode === "fp") {
@@ -311,12 +334,12 @@
         for (var fpi = 0; fpi < ps.length; fpi++) {
             var fpp = ps[fpi];
             if (fpp.screen < 0) continue;
-            var fws = fpp.widgets();
+            var fws = fpp.widgets(), fpInst = instanceOrdinals(fpp);
             for (var fwi = 0; fwi < fws.length; fwi++) {
                 var fw = fws[fwi];
                 if (!inArr(WATCHED, fw.type)) continue;
                 try {
-                    fpOut.results.push({ panel: fpp.id, screen: fpp.screen, type: fw.type, widget: fw.id, fp: fingerprint(fw).fp });
+                    fpOut.results.push({ panel: fpp.id, screen: fpp.screen, type: fw.type, widget: fw.id, instance: fpInst[String(fw.id)], fp: fingerprint(fw).fp });
                     fw.currentConfigGroup = [];
                 } catch (e) { fpOut.errors.push("panel " + fpp.id + " widget " + fw.id + ": " + e); }
             }
@@ -347,12 +370,12 @@
         }
     } else {
         // legacy: first widget of each type on the master panel; the master widgets are reported as "master"
-        var mws = masterPanel ? masterPanel.widgets() : [];
+        var mws = masterPanel ? masterPanel.widgets() : [], minst = masterPanel ? instanceOrdinals(masterPanel) : {};
         for (var wi = 0; wi < mws.length; wi++) {
             var mw = mws[wi];
             if (inArr(WATCHED, mw.type) && !baselines[mw.type]) {
                 baselines[mw.type] = readWidget(mw); btypes.push(mw.type);
-                var mr = { panel: masterPanel.id, screen: 0, type: mw.type, widget: mw.id, status: "master", changedKeys: [] };
+                var mr = { panel: masterPanel.id, screen: 0, type: mw.type, widget: mw.id, instance: minst[String(mw.id)], status: "master", changedKeys: [] };
                 annotate(mr, baselines[mw.type]);
                 result.results.push(mr);
             }
@@ -362,7 +385,7 @@
 
     // Compares one widget with its baseline and (in sync, if allowed) writes the differences.
     function handleWidget(p, w, type, base, canWrite) {
-        var r = { panel: p.id, screen: p.screen, type: type, widget: w.id, status: "in_sync", changedKeys: [] };
+        var r = { panel: p.id, screen: p.screen, type: type, widget: w.id, instance: inst[String(w.id)], status: "in_sync", changedKeys: [] };
         try {
             var t = readWidget(w);
             var d = differ(base, t), di;
@@ -417,7 +440,7 @@
 
     // Reads a widget that has no baseline (desired mode) and reports its state.
     function handleNoBaseline(p, w, type) {
-        var r = { panel: p.id, screen: p.screen, type: type, widget: w.id, status: "no_baseline", changedKeys: [] };
+        var r = { panel: p.id, screen: p.screen, type: type, widget: w.id, instance: inst[String(w.id)], status: "no_baseline", changedKeys: [] };
         try { annotate(r, readWidget(w)); w.currentConfigGroup = []; } catch (e) {
             r.status = "error"; r.error = String(e);
             result.errors.push("panel " + p.id + " widget " + w.id + ": " + e);
@@ -425,6 +448,7 @@
         return r;
     }
 
+    var inst = {};   // widget id -> instance ordinal of the panel being processed
     var sorted = [];
     for (pi = 0; pi < ps.length; pi++) sorted.push(ps[pi]);
     sorted.sort(function (a, b) { return a.screen - b.screen || a.id - b.id; });
@@ -436,6 +460,7 @@
         if (desired === null && p.screen === 0) { result.skipped.push({ panel: p.id, screen: 0, reason: "additional panel on master screen" }); continue; }
         var canWrite = targets === null || inArr(targets, p.id);
         var ws = p.widgets();
+        inst = instanceOrdinals(p);
         var types = desired === null ? btypes : WATCHED;
         for (ti = 0; ti < types.length; ti++) {
             var type = types[ti], base = baselines[type] || null, found = 0;

@@ -194,6 +194,9 @@ pub struct WidgetResult {
     pub widget_type: String,
     /// Widget id; `None` for `missing`.
     pub widget: Option<u32>,
+    /// 0-based position among the widgets of the same type on the panel (by layout position); absent in older outputs.
+    #[serde(default)]
+    pub instance: Option<u32>,
     pub status: Status,
     /// Keys written by this run (sync mode only).
     #[serde(default)]
@@ -243,6 +246,9 @@ pub struct FpEntry {
     #[serde(rename = "type")]
     pub widget_type: String,
     pub widget: u32,
+    /// 0-based position among the widgets of the same type on the panel (by layout position); absent in older outputs.
+    #[serde(default)]
+    pub instance: Option<u32>,
     /// Same value as the `fp` of a status result of this widget.
     pub fp: String,
 }
@@ -255,6 +261,20 @@ pub struct FpReport {
     /// Widgets the script could not read (they are missing from `results`).
     #[serde(default)]
     pub errors: Vec<String>,
+}
+
+/// Logical widget key `type#n`: the type plus the instance ordinal (a missing ordinal counts as 0).
+#[allow(dead_code)] // used by the per-instance planner (Phase 6)
+fn logical_key_of(widget_type: &str, instance: Option<u32>) -> String {
+    format!("{widget_type}#{}", instance.unwrap_or(0))
+}
+
+impl FpEntry {
+    /// Logical key `type#n`, see [`logical_key_of`].
+    #[allow(dead_code)] // used by the per-instance planner (Phase 6)
+    pub fn logical_key(&self) -> String {
+        logical_key_of(&self.widget_type, self.instance)
+    }
 }
 
 impl FpReport {
@@ -323,6 +343,12 @@ pub struct PanelRow<'a> {
 }
 
 impl WidgetResult {
+    /// Logical key `type#n`, see [`logical_key_of`].
+    #[allow(dead_code)] // used by the per-instance planner (Phase 6)
+    pub fn logical_key(&self) -> String {
+        logical_key_of(&self.widget_type, self.instance)
+    }
+
     /// True if a sync run would write something for this widget.
     pub fn needs_sync(&self) -> bool {
         if self.status != Status::Differs {
@@ -638,6 +664,38 @@ mod tests {
         assert_eq!(
             r.results[0].unresolved_keys.as_deref().map(<[String]>::len),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn instance_ordinal_and_logical_key() {
+        // live capture predates the field: missing counts as instance 0
+        let old = Report::parse(LIVE_V2).expect("parses");
+        assert!(old.results.iter().all(|w| w.instance.is_none()));
+        let w = &old.results[0];
+        assert_eq!(w.logical_key(), format!("{}#0", w.widget_type));
+        // mock output carries it
+        let new = Report::parse(SYNTHETIC_V2).expect("parses");
+        assert!(
+            new.results
+                .iter()
+                .filter(|w| w.widget.is_some())
+                .all(|w| w.instance == Some(0))
+        );
+        let mut w = new.results[0].clone();
+        w.widget_type = "org.kde.plasma.systemmonitor".into();
+        w.instance = Some(2);
+        assert_eq!(w.logical_key(), "org.kde.plasma.systemmonitor#2");
+        let fps = FpReport::parse(FP_SYNTHETIC).expect("parses");
+        assert!(fps.results.iter().all(|e| e.instance == Some(0)));
+        assert_eq!(
+            fps.results[0].logical_key(),
+            format!("{}#0", fps.results[0].widget_type)
+        );
+        let bare = r#"{"results":[{"panel":1,"screen":0,"type":"t","widget":5,"fp":"{}"}]}"#;
+        assert_eq!(
+            FpReport::parse(bare).expect("parses").results[0].logical_key(),
+            "t#0"
         );
     }
 

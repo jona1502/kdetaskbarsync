@@ -670,6 +670,7 @@ mod tests {
             screen,
             widget_type: ty.to_string(),
             widget,
+            instance: None,
             status: if c.is_some() {
                 Status::InSync
             } else {

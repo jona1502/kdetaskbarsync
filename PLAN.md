@@ -182,7 +182,7 @@ Entscheidungen:
 Tasks:
 - [x] Spike: Schreibtest live (`addWidget`, `w.index`, verschachtelte Config, `remove`); Ergebnisse in `docs/systemmonitor-findings.md`
 - [x] Verschachtelte Config-Gruppen in `sync.js`, `config.rs` und Mock (gelesen und geschrieben nur mit `var WATCH_NESTED = true;`; die App setzt das Flag noch nicht, dafür fehlt der Instanz-Ordinal)
-- [ ] Instanz-Ordinal pro Widget im Skript
+- [x] Instanz-Ordinal pro Widget im Skript (`instance` in jedem Widget-Ergebnis, nach `w.index` geordnet)
 - [ ] Planner und Snapshot mit logischem Schlüssel `type#n` (Snapshot v2 mit Migration)
 - [ ] Fehlende Widgets anlegen und positionieren (`Action::Add`), angelegte Widgets im Snapshot vermerken
 - [ ] Vom Sync angelegte Widgets entfernen, wenn sie auf dem Master gelöscht wurden
