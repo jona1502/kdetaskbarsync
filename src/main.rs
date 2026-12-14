@@ -21,6 +21,7 @@ mod tray;
 mod tray_app;
 mod ui;
 mod update;
+mod updater;
 mod view;
 mod watcher;
 
