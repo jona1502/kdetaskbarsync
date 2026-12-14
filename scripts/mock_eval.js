@@ -3,6 +3,7 @@
 //   node scripts/mock_eval.js <scenario.json> <prelude>... [--dump]
 // <prelude> are literal JS lines prepended to the script, e.g. 'var MODE = "status";'.
 // Scenario: { "version": "6.8.4", "panels": [ { "id": 1, "screen": 0, "widgets": [ { "id": 2, "type": "...", "config": { "key": "string" | ["list"] } } ] } ] }
+// Optional "index" per widget = layout position (w.index); defaults to the position in "widgets", so widgets() order (by id) can differ from layout order.
 // Nested config (systemmonitor): widgets may also carry "rootKeys" and "groups" (tree of { keys, groups }); General is the "config" map.
 // Prints the script's single JSON line; --dump also prints each widget's final config to stderr.
 // SYNC_JS=<file> runs another version of the script (e.g. `git show origin/main:src/sync.js`).
@@ -21,13 +22,13 @@ function run(scenario, prelude) {
         for (const g of Object.keys((n && n.groups) || {})) node.groups[g] = mkNode(n.groups[g]);
         return node;
     }
-    function mkWidget(wd) {
+    function mkWidget(wd, defaultIndex) {
         const root = mkNode({ keys: wd.rootKeys, groups: wd.groups });
         root.groups.General = { keys: JSON.parse(JSON.stringify(wd.config || {})), groups: {} };
         store[wd.id] = root.groups.General.keys;
         trees[wd.id] = root;
         const w = {
-            id: wd.id, type: wd.type, currentConfigGroup: [],
+            id: wd.id, type: wd.type, index: wd.index === undefined ? defaultIndex : wd.index, currentConfigGroup: [],
             node(create) {   // the node of currentConfigGroup (null if it does not exist and create is false)
                 let n = root;
                 for (const g of w.currentConfigGroup) {
@@ -60,7 +61,7 @@ function run(scenario, prelude) {
         return w;
     }
     const panelObjs = scenario.panels.map(pd => {
-        const ws = pd.widgets.map(mkWidget);
+        const ws = pd.widgets.map((wd, i) => mkWidget(wd, i));   // layout position defaults to the position in the scenario
         return { id: pd.id, screen: pd.screen, widgets: () => ws };
     });
     let out = null;
