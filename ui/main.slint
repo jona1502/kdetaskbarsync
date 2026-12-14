@@ -1,5 +1,5 @@
 // Main window of kdetaskbarsync. Closing it only hides it (handled in Rust).
-import { Button, CheckBox, Palette } from "std-widgets.slint";
+import { Button, CheckBox, Palette, ScrollView } from "std-widgets.slint";
 
 export enum CellState { master, in-sync, differs, missing, error }
 
@@ -33,6 +33,8 @@ export component MainWindow inherits Window {
     title: "KDE Taskbar Sync";
     min-width: 520px;
     preferred-width: 560px;
+    // The content decides the height; the window grows by itself when the content grows (below).
+    preferred-height: content.preferred-height;
 
     in property <string> master-label;
     in property <[RowData]> rows;
@@ -58,6 +60,11 @@ export component MainWindow inherits Window {
     callback check-updates();
     callback open-release();
     callback ignore-release();
+    // Height the content needs. Rust grows a window that became too short for it (the banner
+    // or the table rows appear after the window was sized); it never shrinks the window.
+    out property <length> needed-height: content.preferred-height;
+    callback needed-height-changed(length);
+    changed needed-height => { root.needed-height-changed(root.needed-height); }
 
     // Column widths shared by header and rows.
     property <length> col-panel: 60px;
@@ -65,7 +72,17 @@ export component MainWindow inherits Window {
     property <length> col-taskbar: 120px;
     property <length> col-tray: 120px;
 
-    VerticalLayout {
+    // A window smaller than the content scrolls instead of clipping. The minimum size comes
+    // from the layout, not from a hard-coded height.
+    scroll := ScrollView {
+      width: root.width;
+      height: root.height;
+      content-width: self.visible-width;
+      content-height: max(content.min-height, self.visible-height);
+      content := VerticalLayout {
+        // Follow the visible width so texts wrap and the table columns stretch.
+        width: scroll.content-width;
+        height: scroll.content-height;
         padding: 16px;
         spacing: 10px;
 
@@ -108,6 +125,7 @@ export component MainWindow inherits Window {
             text: root.master-label;
             font-size: 16px;
             font-weight: 600;
+            wrap: word-wrap;
         }
 
         VerticalLayout {
@@ -138,6 +156,7 @@ export component MainWindow inherits Window {
 
         Text {
             text: "Zuletzt gesynct: " + (root.last-sync == "" ? "–" : root.last-sync);
+            wrap: word-wrap;
         }
 
         if root.message != "": Text {
@@ -189,5 +208,6 @@ export component MainWindow inherits Window {
 
         // Absorbs spare vertical space so content stays at the top.
         Rectangle { vertical-stretch: 1; }
+      }
     }
 }

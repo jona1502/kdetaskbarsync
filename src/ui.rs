@@ -16,6 +16,9 @@ mod generated {
     slint::include_modules!();
 }
 
+/// The window never grows taller than this by itself (logical pixels); beyond it scrolls.
+const MAX_AUTO_HEIGHT: f32 = 900.0;
+
 /// State of one table cell (taskbar, tray or launcher of a panel).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellState {
@@ -150,6 +153,21 @@ impl Ui {
         let tx = commands.clone();
         window.on_open_release(move || {
             let _ = tx.send(UiCommand::OpenRelease.into());
+        });
+        // Content that grows (banner, table rows) must not end up behind the scroll bar: make
+        // a window that is too short taller. A user who shrinks the window is left alone,
+        // because this only runs when the needed height itself changes.
+        let weak = window.as_weak();
+        window.on_needed_height_changed(move |needed| {
+            let Some(window) = weak.upgrade() else { return };
+            let scale = window.window().scale_factor();
+            let size = window.window().size();
+            let (width, height) = (size.width as f32 / scale, size.height as f32 / scale);
+            if height < needed {
+                window
+                    .window()
+                    .set_size(slint::LogicalSize::new(width, needed.min(MAX_AUTO_HEIGHT)));
+            }
         });
         window.on_ignore_release(move || {
             let _ = commands.send(UiCommand::IgnoreRelease.into());
