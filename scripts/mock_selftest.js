@@ -165,7 +165,7 @@ const offscreen = scenario();
 offscreen.panels[3].widgets.push({ id: 41, type: ICON, config: { launchers: ["applications:x.desktop"] } });
 assert.ok(!run(offscreen, MODE("fp")).result.results.some(y => y.panel === 40), "a panel on screen -1 is skipped");
 assert.strictEqual(find(p.result, 20, ICON).fp, find(primary, 10, ICON).fp, "equivalent spelling has the same fp");
-assert.deepStrictEqual(Object.keys(p.result.results[0]).sort(), ["fp", "panel", "screen", "type", "widget"], "lean entries");
+assert.deepStrictEqual(Object.keys(p.result.results[0]).sort(), ["fp", "instance", "panel", "screen", "type", "widget"], "lean entries");
 
 // launchers (kickoff): synced per type, [General] only; the migration flag is neither compared nor written
 const KICK = "org.kde.plasma.kickoff";
@@ -394,5 +394,24 @@ assert.ok(s.writes.some(x => x.id === 22), "legacy: the first widget of the type
 assert.ok(s.writes.every(x => x.id === 22), "only the other panel is written");
 assert.strictEqual(byWidget(s.result, 22).verifiedInSync, true);
 assert.strictEqual(s.trees[22].groups.Sensors.keys.highPrioritySensorIds, '["cpu/all/usage","cpu/all/averageTemperature"]');
+
+// instance ordinals follow the layout position (w.index), not the widgets() order (by id); index -1 (just added) comes last, by id
+const layout = { version: "x", panels: [
+    { id: 10, screen: 0, widgets: [
+        { id: 11, type: SM, index: 2, config: {} }, { id: 12, type: SM, index: 0, config: {} }, { id: 13, type: SM, index: 1, config: {} },
+        { id: 14, type: ICON, index: 3, config: {} }, { id: 15, type: SM, index: -1, config: {} }, { id: 16, type: SM, index: -1, config: {} } ] },
+    { id: 20, screen: 1, widgets: [{ id: 21, type: SM, config: {} }, { id: 22, type: ICON, config: {} }, { id: 23, type: SM, config: {} }] } ] };
+const ordinals = (res, panel, type) => res.results.filter(x => x.panel === panel && x.type === type).map(x => x.widget + ":" + x.instance).sort();
+for (const mode of ["status", "fp"]) {
+    r = run(layout, MODE(mode) + "\n" + NESTED + "\nvar DESIRED = {};").result;
+    assert.deepStrictEqual(ordinals(r, 10, SM), ["11:2", "12:0", "13:1", "15:3", "16:4"], mode + ": ordinals follow w.index, unindexed last by id");
+    assert.deepStrictEqual(ordinals(r, 10, ICON), ["14:0"], "every type counts on its own");
+    assert.deepStrictEqual(ordinals(r, 20, SM), ["21:0", "23:1"], "the mock derives a missing index from the scenario order");
+}
+r = run(layout, MODE("status") + "\n" + NESTED).result;   // legacy: master widget and compared widgets carry it too
+assert.strictEqual(r.results.find(x => x.status === "master" && x.type === SM).instance, 2, "legacy master: widget 11 is instance 2 by layout");
+assert.deepStrictEqual(ordinals(r, 20, SM), ["21:0", "23:1"]);
+s = run(layout, MODE("sync") + "\n" + NESTED + "\nvar DESIRED = {};");
+assert.ok(s.result.results.every(x => typeof x.instance === "number"), "no_baseline results carry it as well");
 
 console.log("mock_selftest: ok");
