@@ -282,7 +282,6 @@ pub fn split_logical_key(key: &str) -> (&str, u32) {
 
 impl FpEntry {
     /// Logical key `type#n`, see [`logical_key_of`].
-    #[allow(dead_code)] // used by the poll gate once the app compares logical keys
     pub fn logical_key(&self) -> String {
         logical_key_of(&self.widget_type, self.instance)
     }

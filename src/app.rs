@@ -245,14 +245,20 @@ fn effective_poll(poll_ms: u32, last_fp: Duration) -> Option<Duration> {
     Some(Duration::from_millis(u64::from(poll_ms)).max(stretched))
 }
 
-/// Widget id to fingerprint of every widget a report carries one for (what `fingerprints()`
-/// returns for the same state).
+/// What the poll gate remembers of a widget: its logical key and fingerprint. The key is part
+/// of it so that moving a widget (its ordinal changes, its config does not) is noticed too.
+fn seen_value(key: &str, fp: &str) -> String {
+    format!("{key}\n{fp}")
+}
+
+/// Widget id to key and fingerprint of every widget a report carries one for (what
+/// `fingerprints()` returns for the same state).
 fn seen_in(report: &Report) -> HashMap<u32, String> {
     report
         .results
         .iter()
         .filter(|w| w.screen >= 0)
-        .filter_map(|w| Some((w.widget?, w.fp.clone()?)))
+        .filter_map(|w| Some((w.widget?, seen_value(&w.logical_key(), w.fp.as_ref()?))))
         .collect()
 }
 
@@ -391,6 +397,9 @@ enum Cycle {
     Done,
     /// A write found a widget changed since it was planned: nothing was committed, plan again.
     Stale,
+    /// The cycle read the legacy status (there was no snapshot yet), which never covers the
+    /// nested widget types, and has filled the snapshot since: read again, now against it.
+    Again,
 }
 
 /// The worker's state and logic. Generic over the Plasma client so tests can use a fake.
@@ -636,7 +645,7 @@ where
         let seen: HashMap<u32, String> = report
             .results
             .into_iter()
-            .map(|e| (e.widget, e.fp))
+            .map(|e| (e.widget, seen_value(&e.logical_key(), &e.fp)))
             .collect();
         Ok((seen != self.last_seen).then_some(seen))
     }
@@ -682,6 +691,8 @@ where
         loop {
             match self.cycle(allow_sync)? {
                 Cycle::Done => return Ok(()),
+                // terminates: the next status is read against a non-empty snapshot
+                Cycle::Again => {}
                 Cycle::Stale if retries < MAX_STALE_RETRIES => retries += 1,
                 Cycle::Stale => {
                     self.report_error(
@@ -703,6 +714,7 @@ where
     fn cycle(&mut self, allow_sync: bool) -> Res<Cycle> {
         let report = self.read_status()?;
         self.trace.mark("status");
+        let legacy = report.results.iter().any(|w| w.status == Status::Master);
         let now = Instant::now();
         self.recently_written
             .retain(|_, at| now.saturating_duration_since(*at) < RECENT_KEEP);
@@ -735,6 +747,9 @@ where
         if syncing.is_empty() {
             self.commit(&plan, &stopped);
             self.stuck_syncs = 0;
+            if legacy && self.snapshot.entries().next().is_some() {
+                return Ok(Cycle::Again);
+            }
             let report = self.rebaselined(report)?;
             self.emit_status(report);
             return Ok(Cycle::Done);
@@ -797,6 +812,9 @@ where
         let notice = notice_of(&syncing);
         (self.emit)(AppEvent::Notice(notice));
         self.emit_source(&plan, &report);
+        if legacy && converged && self.snapshot.entries().next().is_some() {
+            return Ok(Cycle::Again);
+        }
         let after = self.rebaselined(after)?;
         self.emit_status(after);
         Ok(Cycle::Done)
@@ -1350,7 +1368,9 @@ mod tests {
                         Some(c) if c.canon() == canon => Status::InSync,
                         Some(_) => Status::Differs,
                     },
-                    // legacy: the first widget of each type on screen 0 is the master
+                    // legacy: the first widget of each type on screen 0 is the master; the
+                    // script never reads the nested types in this mode
+                    None if w.ty == SM => continue,
                     None => {
                         let master = sim
                             .widgets
@@ -2389,6 +2409,229 @@ mod tests {
         pin(&sim, 104, "applications:other.desktop");
         steps.tick();
         assert_eq!(sim.count("sync"), 1);
+    }
+
+    // ---- several instances of one type ----
+
+    const SM: &str = "org.kde.plasma.systemmonitor";
+    const TITLES: [&str; 3] = ["CPU", "GPU", "RAM"];
+
+    fn sm_k(n: u32) -> String {
+        format!("{SM}#{n}")
+    }
+
+    fn sm_cfg(title: &str) -> Config {
+        cfg(vec![(
+            "Appearance|title",
+            Entry {
+                list: false,
+                set: false,
+                v: Value::Scalar(title.into()),
+            },
+        )])
+    }
+
+    /// Widget id of instance `n` of the systemmonitor on `panel`.
+    fn smw(panel: u32, n: u32) -> u32 {
+        4000 + panel * 10 + n
+    }
+
+    /// `world()` plus three systemmonitor widgets (CPU, GPU, RAM) on every panel.
+    fn sm_world() -> Vec<FakeWidget> {
+        let mut widgets = world();
+        for &(panel, screen) in &PANELS {
+            for (n, title) in (0u32..).zip(TITLES) {
+                widgets.push(FakeWidget {
+                    panel,
+                    screen,
+                    ty: SM,
+                    instance: n,
+                    widget: smw(panel, n),
+                    config: sm_cfg(title),
+                });
+            }
+        }
+        widgets
+    }
+
+    /// `agreed()` plus the three systemmonitor instances.
+    fn sm_agreed() -> Snapshot {
+        let mut snap = agreed();
+        for (n, title) in (0u32..).zip(TITLES) {
+            let mut members: Vec<u32> = PANELS.iter().map(|(p, _)| smw(*p, n)).collect();
+            members.sort_unstable();
+            let value = serde_json::to_value(sm_cfg(title)).expect("serialises");
+            snap.set_entry(&sm_k(n), value, members);
+        }
+        snap
+    }
+
+    fn retitle(sim: &Fake, panel: u32, n: u32, title: &str) {
+        sim.edit(smw(panel, n), |c| *c = sm_cfg(title));
+    }
+
+    fn title_of(sim: &Fake, panel: u32, n: u32) -> Config {
+        sim.config(smw(panel, n))
+    }
+
+    fn sm_opts() -> Opts {
+        let mut opts = Opts::new(true);
+        opts.snapshot = sm_agreed();
+        opts
+    }
+
+    #[test]
+    fn a_change_on_instance_1_reaches_only_instance_1_elsewhere() {
+        let sim = Fake::with_world(sm_world());
+        let mut steps = Steps::started(sim.clone(), sm_opts());
+        assert_eq!(
+            sim.count("sync"),
+            0,
+            "three different master instances are no change"
+        );
+        retitle(&sim, 104, 1, "GPU 2");
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("sync"), 1);
+        for panel in [179, 79] {
+            assert_eq!(title_of(&sim, panel, 1), sm_cfg("GPU 2"));
+            assert_eq!(title_of(&sim, panel, 0), sm_cfg("CPU"));
+            assert_eq!(title_of(&sim, panel, 2), sm_cfg("RAM"));
+        }
+        let sim = sim.0.borrow();
+        let (_, input) = sim
+            .inputs
+            .iter()
+            .find(|(mode, _)| *mode == Mode::Sync)
+            .expect("one sync");
+        let keys: Vec<&str> = input
+            .desired
+            .iter()
+            .flat_map(|d| d.keys())
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, [sm_k(1)]);
+        assert_eq!(sim.writes, [smw(179, 1), smw(79, 1)]);
+        // the snapshot knows the new instance title, the others are untouched
+        let (_, last) = (steps.snapshot().clone(), steps.snapshot());
+        let canonical = |n: u32| last.entry(&sm_k(n)).expect("stored").canonical.clone();
+        assert_eq!(
+            canonical(1),
+            serde_json::to_value(sm_cfg("GPU 2")).expect("serialises")
+        );
+        assert_eq!(
+            canonical(0),
+            serde_json::to_value(sm_cfg("CPU")).expect("serialises")
+        );
+    }
+
+    #[test]
+    fn first_start_adopts_three_different_instances_without_writing() {
+        let sim = Fake::with_world(sm_world());
+        let mut opts = Opts::new(true);
+        opts.snapshot = Snapshot::default();
+        let out = go(&sim, opts, &[]);
+        assert_eq!(sim.count("sync"), 0);
+        let last = out.snapshots.last().expect("snapshot saved");
+        for n in 0..3 {
+            assert_eq!(last.entry(&sm_k(n)).map(|e| e.members.len()), Some(3));
+        }
+        assert!(out.statuses()[0].0.is_all_in_sync());
+    }
+
+    #[test]
+    fn a_v1_snapshot_is_adopted_without_any_write() {
+        // a v1 file: the same content as `agreed()`, keyed by the bare type
+        let dir =
+            std::env::temp_dir().join(format!("kdetaskbarsync-app-v1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("snapshot.json");
+        let mut v1 = serde_json::to_value(agreed()).expect("serialises");
+        let keys = v1["keys"].take();
+        let types: serde_json::Map<String, serde_json::Value> = keys
+            .as_object()
+            .expect("object")
+            .iter()
+            .map(|(k, v)| (k.trim_end_matches("#0").to_string(), v.clone()))
+            .collect();
+        v1 = serde_json::json!({"version": 1, "pending": false, "types": types});
+        std::fs::write(&path, v1.to_string()).expect("write");
+        let (snapshot, status) = Snapshot::load_from(&path);
+        assert_eq!(status, LoadStatus::Migrated);
+        let sim = Fake::with_world(world());
+        let mut opts = Opts::new(true);
+        opts.snapshot = snapshot;
+        let out = go(&sim, opts, &[]);
+        assert_eq!(
+            sim.count("sync"),
+            0,
+            "an old snapshot is no reason to write"
+        );
+        assert!(out.snapshots.is_empty(), "and none to save the snapshot");
+        assert!(out.statuses()[0].0.is_all_in_sync());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            v1.to_string(),
+            "the old file is untouched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alternating_sources_stop_only_that_instance() {
+        let sim = Fake::with_world(sm_world());
+        let mut steps = Steps::started(sim.clone(), sm_opts());
+        for i in 0..4 {
+            let panel = if i % 2 == 0 { 104 } else { 179 };
+            steps.settle();
+            retitle(&sim, panel, 1, &format!("flip {i}"));
+            steps.send(Msg::ConfigChanged);
+        }
+        let halted: Vec<&String> = steps.rig.worker.halted.iter().collect();
+        assert_eq!(halted, [&sm_k(1)]);
+        let events = steps.events();
+        let errs = errors(&events);
+        assert_eq!(errs.len(), 1);
+        assert!(
+            errs[0].starts_with(FLIP_FLOP_PREFIX) && errs[0].contains("Systemmonitor 2"),
+            "{}",
+            errs[0]
+        );
+        // the other instances and types keep syncing
+        let syncs = sim.count("sync");
+        steps.settle();
+        retitle(&sim, 79, 0, "CPU 2");
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("sync"), syncs + 1);
+        assert_eq!(title_of(&sim, 179, 0), sm_cfg("CPU 2"));
+        assert_eq!(title_of(&sim, 104, 0), sm_cfg("CPU 2"));
+        assert!(steps.rig.worker.sources.contains_key(&sm_k(1)));
+        assert!(!steps.rig.worker.halted.contains(&sm_k(0)));
+    }
+
+    #[test]
+    fn moving_a_widget_changes_the_poll_gate() {
+        // same widgets, same configs, but two instances swapped places on one panel
+        let sim = Fake::with_world(sm_world());
+        let mut opts = sm_opts();
+        opts.poll_ms = 750;
+        let mut steps = Steps::started(sim.clone(), opts);
+        steps.tick();
+        let before = sim.count("status");
+        for w in sim
+            .0
+            .borrow_mut()
+            .widgets
+            .iter_mut()
+            .filter(|w| w.panel == 104 && w.ty == SM)
+        {
+            w.instance = [1, 0, 2][w.instance as usize];
+        }
+        steps.tick();
+        assert!(
+            sim.count("status") > before,
+            "the changed ordinals trigger a check"
+        );
     }
 
     // ---- flip-flop guard ----
