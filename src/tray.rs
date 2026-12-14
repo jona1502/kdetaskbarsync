@@ -32,6 +32,8 @@ struct SyncTray {
     auto_sync: bool,
     source_any: bool,
     status: String,
+    /// Tag of a newer, not ignored release, e.g. `v0.3.0`.
+    update_tag: Option<String>,
     notify: Notify,
     /// Extra icon theme root with the bundled icons (see [`crate::icons`]).
     icon_theme_path: String,
@@ -70,9 +72,13 @@ impl Tray for SyncTray {
     }
 
     fn tool_tip(&self) -> ToolTip {
+        let description = match &self.update_tag {
+            Some(tag) => format!("{}\nUpdate {tag} verfügbar", self.status),
+            None => self.status.clone(),
+        };
         ToolTip {
             title: TITLE.into(),
-            description: self.status.clone(),
+            description,
             icon_name: String::new(),
             icon_pixmap: Vec::new(),
         }
@@ -84,7 +90,7 @@ impl Tray for SyncTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        vec![
+        let mut items: Vec<MenuItem<Self>> = vec![
             StandardItem {
                 label: "Öffnen".into(),
                 icon_name: "window".into(),
@@ -99,6 +105,20 @@ impl Tray for SyncTray {
                 ..Default::default()
             }
             .into(),
+        ];
+        if let Some(tag) = &self.update_tag {
+            // The window shows the banner with the release actions.
+            items.push(
+                StandardItem {
+                    label: format!("Update auf {tag} verfügbar…"),
+                    icon_name: "update-none".into(),
+                    activate: Box::new(|tray: &mut Self| tray.send(UiCommand::ShowWindow)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.extend([
             CheckmarkItem {
                 label: "Automatisch syncen".into(),
                 checked: self.auto_sync,
@@ -134,7 +154,8 @@ impl Tray for SyncTray {
                 ..Default::default()
             }
             .into(),
-        ]
+        ]);
+        items
     }
 }
 
@@ -159,6 +180,7 @@ impl TrayHandle {
             auto_sync,
             source_any,
             status: String::new(),
+            update_tag: None,
             // A send only fails if the receiver is gone, i.e. the app is shutting down.
             notify: Box::new(move |command| {
                 let _ = commands.send(command.into());
@@ -179,6 +201,12 @@ impl TrayHandle {
         self.handle.update(|tray| tray.source_any = on);
     }
 
+    /// Shows or hides the update entry (`Some(tag)` of a newer, not ignored release).
+    pub fn set_update(&self, tag: Option<&str>) {
+        let tag = tag.map(str::to_owned);
+        self.handle.update(move |tray| tray.update_tag = tag);
+    }
+
     /// Sets the tooltip body: a short status or the last error.
     pub fn set_status(&self, text: &str) {
         self.handle.update(|tray| tray.status = text.to_owned());
@@ -197,6 +225,7 @@ mod tests {
             auto_sync,
             source_any: true,
             status: String::new(),
+            update_tag: None,
             notify: Box::new(move |command| {
                 let _ = tx.send(command);
             }),
@@ -230,6 +259,39 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(UiCommand::ShowWindow));
         assert_eq!(rx.try_recv(), Ok(UiCommand::SyncNow));
         assert_eq!(rx.try_recv(), Ok(UiCommand::Quit));
+    }
+
+    #[test]
+    fn update_entry_follows_sync_and_opens_the_window() {
+        let (mut tray, rx) = tray(true);
+        assert_eq!(tray.menu().len(), 6);
+        tray.update_tag = Some("v0.3.0".into());
+        let menu = tray.menu();
+        assert_eq!(menu.len(), 7);
+        assert!(matches!(&menu[1], MenuItem::Standard(i) if i.label == "Jetzt syncen"));
+        assert!(
+            matches!(&menu[2], MenuItem::Standard(i) if i.label == "Update auf v0.3.0 verfügbar…")
+        );
+        click(&mut tray, 2);
+        assert_eq!(rx.try_recv(), Ok(UiCommand::ShowWindow));
+        // Everything after the entry moves down by one, "Beenden" stays last.
+        assert!(
+            matches!(&tray.menu()[3], MenuItem::Checkmark(c) if c.label == "Automatisch syncen")
+        );
+        click(&mut tray, 6);
+        assert_eq!(rx.try_recv(), Ok(UiCommand::Quit));
+        assert!(matches!(tray.menu()[5], MenuItem::Separator));
+    }
+
+    #[test]
+    fn tooltip_mentions_the_update() {
+        let (mut tray, _rx) = tray(true);
+        tray.status = "Alles synchron".into();
+        tray.update_tag = Some("v0.3.0".into());
+        assert_eq!(
+            tray.tool_tip().description,
+            "Alles synchron\nUpdate v0.3.0 verfügbar"
+        );
     }
 
     #[test]

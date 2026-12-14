@@ -7,7 +7,7 @@
 //! feed the same [`Shared`] state, which pushes changes to window and tray.
 
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -16,7 +16,8 @@ use crate::instance::{self, Instance};
 use crate::state::{SourceMode, State};
 use crate::tray::TrayHandle;
 use crate::ui::{Ui, UiCommand, UiHandle, ViewState};
-use crate::updater::{self, Settings, UpdateHandle};
+use crate::update::{self, InstallMethod};
+use crate::updater::{self, Settings, UpdateHandle, UpdateStatus};
 use crate::view::ViewModel;
 use crate::watcher::{self, ConfigWatcher, WatcherHandle};
 use crate::{EXIT_ERROR, EXIT_IN_SYNC, WATCH_DEBOUNCE};
@@ -31,6 +32,7 @@ struct Pushed {
     tooltip: Option<String>,
     auto_sync: Option<bool>,
     source_any: Option<bool>,
+    update_tag: Option<String>,
 }
 
 struct Inner {
@@ -43,6 +45,12 @@ struct Shared {
     inner: Mutex<Inner>,
     ui: UiHandle,
     tray: Option<TrayHandle>,
+    /// Set once after start-up (the checker needs the worker, which needs this); stays unset
+    /// when the checker thread could not start.
+    updater: OnceLock<UpdateHandle>,
+    /// Running version (text) and install method, for the update banner.
+    installed: String,
+    install_method: InstallMethod,
 }
 
 impl Shared {
@@ -54,6 +62,9 @@ impl Shared {
             }),
             ui,
             tray,
+            updater: OnceLock::new(),
+            installed: update::installed_version(),
+            install_method: update::install_method(),
         }
     }
 
@@ -85,7 +96,27 @@ impl Shared {
         self.push(&mut inner);
     }
 
+    /// Refreshes the window and the tray for a while after a manual update action: the
+    /// checker works in the background (a fetch may take seconds), so the result arrives later.
+    fn refresh_soon(self: &Arc<Self>) {
+        let shared = Arc::clone(self);
+        // Failing to start the helper only delays the update display to the periodic refresh.
+        let _ = thread::Builder::new()
+            .name("update-refresh".into())
+            .spawn(move || {
+                for _ in 0..40 {
+                    thread::sleep(Duration::from_millis(500));
+                    shared.refresh();
+                }
+            });
+    }
+
     fn push(&self, inner: &mut Inner) {
+        if let Some(updater) = self.updater.get() {
+            inner
+                .model
+                .set_update(&updater.status(), &self.installed, self.install_method);
+        }
         let view = inner.model.view(SystemTime::now());
         if inner.pushed.view.as_ref() != Some(&view) {
             // Fails only once the event loop has ended, when nobody looks anymore.
@@ -103,6 +134,11 @@ impl Shared {
             tray.set_auto_sync(auto_sync);
             inner.pushed.auto_sync = Some(auto_sync);
         }
+        let update_tag = inner.model.update_tag().map(str::to_owned);
+        if inner.pushed.update_tag != update_tag {
+            tray.set_update(update_tag.as_deref());
+            inner.pushed.update_tag = update_tag;
+        }
         let source_any = inner.model.source_mode() == SourceMode::Any;
         if inner.pushed.source_any != Some(source_any) {
             tray.set_source_any(source_any);
@@ -118,6 +154,7 @@ fn dispatch(
     worker: AppHandle,
     watcher: WatcherHandle,
 ) {
+    let updater = shared.updater.get().cloned();
     let to_worker = worker.sender();
     // A send only fails if the worker ended, which only happens during shutdown.
     for command in commands {
@@ -146,11 +183,51 @@ fn dispatch(
                 let error = result.err().map(|e| e.to_string());
                 shared.update_forced(|m| m.set_autostart(enabled, error));
             }
+            UiCommand::SetUpdateCheck(on) => {
+                let _ = to_worker.send(Msg::SetUpdateCheck(on));
+                if let Some(updater) = &updater {
+                    updater.set_enabled(on);
+                }
+                shared.update_forced(|m| m.set_update_check(on));
+            }
+            UiCommand::CheckForUpdates => {
+                if let Some(updater) = &updater {
+                    updater.check_now();
+                    shared.update_forced(|m| m.set_update_error(None));
+                    shared.refresh_soon();
+                }
+            }
+            UiCommand::OpenRelease => {
+                // The URL comes from the checker, never from the window.
+                let url = match updater.as_ref().map(UpdateHandle::status) {
+                    Some(UpdateStatus::Available { release, .. }) => Some(release.url),
+                    _ => None,
+                };
+                if let Some(url) = url {
+                    let error = update::open_url(&url).err();
+                    shared.update_forced(|m| m.set_update_error(error));
+                }
+            }
+            UiCommand::IgnoreRelease => {
+                let tag = match updater.as_ref().map(UpdateHandle::status) {
+                    Some(UpdateStatus::Available { release, .. }) => Some(release.tag),
+                    _ => None,
+                };
+                if let (Some(tag), Some(updater)) = (tag, &updater) {
+                    let _ = to_worker.send(Msg::SetIgnoredVersion(Some(tag.clone())));
+                    updater.set_ignored(Some(tag));
+                    shared.update_forced(|m| m.set_update_error(None));
+                    shared.refresh_soon();
+                }
+            }
             UiCommand::ShowWindow => {
                 let _ = shared.ui.show();
             }
             UiCommand::Quit => break,
         }
+    }
+    if let Some(updater) = &updater {
+        updater.stop();
     }
     watcher.stop();
     worker.shutdown();
@@ -223,6 +300,7 @@ pub fn run() -> u8 {
 
     let mut model = ViewModel::new(state.auto_sync, crate::autostart::is_enabled());
     model.apply(AppEvent::SourceMode(state.source_mode));
+    model.set_update_check(state.update_check);
     let shared = Arc::new(Shared::new(model, ui.handle(), tray.clone()));
     shared.refresh();
 
@@ -251,6 +329,11 @@ pub fn run() -> u8 {
         // A send only fails once the worker has ended (shutdown).
         let _ = to_worker.send(Msg::SetLastCheck(at));
     });
+    if let Some(updater) = &_updater {
+        // Cannot fail: set once, before the dispatcher thread exists.
+        let _ = shared.updater.set(updater.clone());
+        shared.refresh();
+    }
     let watcher = watcher::default_config_path()
         .and_then(ConfigWatcher::new)
         .and_then(|w| w.spawn(WATCH_DEBOUNCE, worker.sender()));

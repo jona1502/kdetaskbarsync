@@ -1,5 +1,5 @@
 // Main window of kdetaskbarsync. Closing it only hides it (handled in Rust).
-import { Button, CheckBox, Palette } from "std-widgets.slint";
+import { Button, CheckBox, Palette, ScrollView } from "std-widgets.slint";
 
 export enum CellState { master, in-sync, differs, missing, error }
 
@@ -33,7 +33,8 @@ export component MainWindow inherits Window {
     title: "KDE Taskbar Sync";
     min-width: 520px;
     preferred-width: 560px;
-    min-height: 340px;
+    // The content decides the height; the window grows by itself when the content grows (below).
+    preferred-height: content.preferred-height;
 
     in property <string> master-label;
     in property <[RowData]> rows;
@@ -44,11 +45,26 @@ export component MainWindow inherits Window {
     in-out property <bool> auto-sync;
     in-out property <bool> autostart;
     in-out property <bool> source-any;
+    in-out property <bool> update-check;
+    // Empty banner title hides the update banner.
+    in property <string> update-banner-title;
+    in property <string> update-banner-hint;
+    // Empty string hides the result line of the update check.
+    in property <string> update-status;
 
     callback sync-now();
     callback auto-sync-toggled(bool);
     callback source-any-toggled(bool);
     callback autostart-toggled(bool);
+    callback update-check-toggled(bool);
+    callback check-updates();
+    callback open-release();
+    callback ignore-release();
+    // Height the content needs. Rust grows a window that became too short for it (the banner
+    // or the table rows appear after the window was sized); it never shrinks the window.
+    out property <length> needed-height: content.preferred-height;
+    callback needed-height-changed(length);
+    changed needed-height => { root.needed-height-changed(root.needed-height); }
 
     // Column widths shared by header and rows.
     property <length> col-panel: 60px;
@@ -56,14 +72,60 @@ export component MainWindow inherits Window {
     property <length> col-taskbar: 120px;
     property <length> col-tray: 120px;
 
-    VerticalLayout {
+    // A window smaller than the content scrolls instead of clipping. The minimum size comes
+    // from the layout, not from a hard-coded height.
+    scroll := ScrollView {
+      width: root.width;
+      height: root.height;
+      content-width: self.visible-width;
+      content-height: max(content.min-height, self.visible-height);
+      content := VerticalLayout {
+        // Follow the visible width so texts wrap and the table columns stretch.
+        width: scroll.content-width;
+        height: scroll.content-height;
         padding: 16px;
         spacing: 10px;
+
+        if root.update-banner-title != "": Rectangle {
+            background: #d9822b.transparentize(0.85);
+            border-color: #d9822b;
+            border-width: 1px;
+            border-radius: 4px;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+
+                Text {
+                    text: root.update-banner-title;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.update-banner-hint;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Button {
+                        text: "Ansehen";
+                        primary: true;
+                        clicked => { root.open-release(); }
+                    }
+                    Button {
+                        text: "Ignorieren";
+                        clicked => { root.ignore-release(); }
+                    }
+                }
+            }
+        }
 
         Text {
             text: root.master-label;
             font-size: 16px;
             font-weight: 600;
+            wrap: word-wrap;
         }
 
         VerticalLayout {
@@ -94,6 +156,7 @@ export component MainWindow inherits Window {
 
         Text {
             text: "Zuletzt gesynct: " + (root.last-sync == "" ? "–" : root.last-sync);
+            wrap: word-wrap;
         }
 
         if root.message != "": Text {
@@ -124,7 +187,27 @@ export component MainWindow inherits Window {
             toggled => { root.autostart-toggled(self.checked); }
         }
 
+        CheckBox {
+            text: "Auf Updates prüfen";
+            checked <=> root.update-check;
+            toggled => { root.update-check-toggled(self.checked); }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button {
+                text: "Nach Updates suchen";
+                clicked => { root.check-updates(); }
+            }
+            if root.update-status != "": Text {
+                text: root.update-status;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+
         // Absorbs spare vertical space so content stays at the top.
         Rectangle { vertical-stretch: 1; }
+      }
     }
 }

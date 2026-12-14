@@ -8,7 +8,9 @@ use std::time::{Duration, SystemTime};
 use crate::app::{AppEvent, FLIP_FLOP_PREFIX};
 use crate::plasma::{Report, Status, WidgetResult};
 use crate::state::SourceMode;
-use crate::ui::{CellState, RowView, ViewState};
+use crate::ui::{CellState, RowView, UpdateView, ViewState};
+use crate::update::InstallMethod;
+use crate::updater::UpdateStatus;
 
 /// Shown while plasmashell is not reachable (or nothing was read yet).
 pub const WAITING: &str = "Warte auf plasmashell…";
@@ -80,6 +82,57 @@ fn describe_error(text: &str) -> String {
     }
 }
 
+/// Hint under the update banner, depending on how the app was installed.
+pub fn install_hint(method: InstallMethod) -> &'static str {
+    match method {
+        InstallMethod::Pacman => {
+            "Installation über pacman: Paket aus dem Release mit `pacman -U` installieren"
+        }
+        InstallMethod::UserLocal | InstallMethod::Unknown => {
+            "Neu bauen und installieren, siehe README"
+        }
+    }
+}
+
+/// The newer, not ignored release (its tag), if any. This is what the tray entry offers.
+pub fn available_tag(status: &UpdateStatus) -> Option<&str> {
+    match status {
+        UpdateStatus::Available { release, .. } => Some(release.tag.as_str()),
+        _ => None,
+    }
+}
+
+/// Maps the checker status to the banner and the status line of the window.
+/// `installed` is the running version without `v`, e.g. `0.2.0`.
+pub fn update_view(status: &UpdateStatus, installed: &str, method: InstallMethod) -> UpdateView {
+    match status {
+        UpdateStatus::Unknown => UpdateView::default(),
+        UpdateStatus::UpToDate {
+            ignored: Some(release),
+            ..
+        } => UpdateView {
+            status: format!("{} ist verfügbar (ignoriert)", release.tag),
+            ..UpdateView::default()
+        },
+        UpdateStatus::UpToDate { ignored: None, .. } => UpdateView {
+            status: format!("Aktuell (v{installed})"),
+            ..UpdateView::default()
+        },
+        UpdateStatus::Available { release, .. } => UpdateView {
+            banner_title: format!(
+                "Update verfügbar: {} (installiert: {installed})",
+                release.tag
+            ),
+            banner_hint: install_hint(method).to_string(),
+            status: String::new(),
+        },
+        UpdateStatus::Failed(error) => UpdateView {
+            status: format!("Prüfung fehlgeschlagen: {error}"),
+            ..UpdateView::default()
+        },
+    }
+}
+
 /// Everything the window and the tray derive their content from.
 #[derive(Debug, Clone, Default)]
 pub struct ViewModel {
@@ -96,6 +149,13 @@ pub struct ViewModel {
     last_source: Option<(String, String)>,
     /// Hint for the user (e.g. a conflict), shown in the message line.
     notice: Option<String>,
+    update_check: bool,
+    /// Banner and status line derived from the checker status.
+    update: UpdateView,
+    /// Tag of the newer, not ignored release (offered by the tray entry).
+    update_tag: Option<String>,
+    /// Failure of an update action (opening the release page), shown in the status line.
+    update_error: Option<String>,
 }
 
 impl ViewModel {
@@ -131,6 +191,27 @@ impl ViewModel {
                 source.map(|(panel, screen)| (panel.to_string(), screen.to_string())),
             ),
         }
+    }
+
+    /// Records the state of the "Auf Updates prüfen" switch.
+    pub fn set_update_check(&mut self, on: bool) {
+        self.update_check = on;
+    }
+
+    /// Takes over what the update checker currently knows.
+    pub fn set_update(&mut self, status: &UpdateStatus, installed: &str, method: InstallMethod) {
+        self.update = update_view(status, installed, method);
+        self.update_tag = available_tag(status).map(str::to_owned);
+    }
+
+    /// Sets or clears the failure of an update action; it replaces the status line.
+    pub fn set_update_error(&mut self, error: Option<String>) {
+        self.update_error = error;
+    }
+
+    /// Tag of the newer, not ignored release, if any.
+    pub fn update_tag(&self) -> Option<&str> {
+        self.update_tag.as_deref()
     }
 
     pub fn auto_sync(&self) -> bool {
@@ -202,6 +283,14 @@ impl ViewModel {
             auto_sync: self.auto_sync,
             autostart: self.autostart,
             source_any: self.source_mode == SourceMode::Any,
+            update_check: self.update_check,
+            update: UpdateView {
+                status: self
+                    .update_error
+                    .clone()
+                    .unwrap_or_else(|| self.update.status.clone()),
+                ..self.update.clone()
+            },
         }
     }
 
@@ -255,6 +344,101 @@ mod tests {
             tray,
             launcher: CellState::Missing,
         }
+    }
+
+    fn release(tag: &str) -> crate::update::Release {
+        crate::update::Release {
+            tag: tag.into(),
+            version: crate::update::parse_version(tag).expect("valid tag"),
+            url: format!("https://github.com/jona1502/kdetaskbarsync/releases/tag/{tag}"),
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn update_view_covers_every_status() {
+        let m = InstallMethod::Unknown;
+        assert_eq!(
+            update_view(&UpdateStatus::Unknown, "0.2.0", m),
+            UpdateView::default()
+        );
+        let up_to_date = UpdateStatus::UpToDate {
+            checked_at: 1,
+            ignored: None,
+        };
+        let v = update_view(&up_to_date, "0.2.0", m);
+        assert_eq!(v.status, "Aktuell (v0.2.0)");
+        assert_eq!(v.banner_title, "");
+        let ignored = UpdateStatus::UpToDate {
+            checked_at: 1,
+            ignored: Some(release("v0.3.0")),
+        };
+        let v = update_view(&ignored, "0.2.0", m);
+        assert_eq!(v.status, "v0.3.0 ist verfügbar (ignoriert)");
+        assert_eq!(v.banner_title, "");
+        let available = UpdateStatus::Available {
+            release: release("v0.3.0"),
+            checked_at: 1,
+        };
+        let v = update_view(&available, "0.2.0", m);
+        assert_eq!(
+            v.banner_title,
+            "Update verfügbar: v0.3.0 (installiert: 0.2.0)"
+        );
+        assert_eq!(v.banner_hint, "Neu bauen und installieren, siehe README");
+        assert_eq!(v.status, "");
+        let v = update_view(&UpdateStatus::Failed("offline".into()), "0.2.0", m);
+        assert_eq!(v.status, "Prüfung fehlgeschlagen: offline");
+        assert_eq!(v.banner_title, "");
+    }
+
+    #[test]
+    fn model_shows_update_state_and_action_errors() {
+        let mut model = ViewModel::new(true, false);
+        let now = SystemTime::UNIX_EPOCH;
+        assert!(!model.view(now).update_check);
+        model.set_update_check(true);
+        model.set_update(
+            &UpdateStatus::Available {
+                release: release("v0.3.0"),
+                checked_at: 1,
+            },
+            "0.2.0",
+            InstallMethod::Pacman,
+        );
+        let view = model.view(now);
+        assert!(view.update_check);
+        assert!(view.update.banner_title.contains("v0.3.0"));
+        assert_eq!(model.update_tag(), Some("v0.3.0"));
+        model.set_update_error(Some("xdg-open: nicht gefunden".into()));
+        assert_eq!(model.view(now).update.status, "xdg-open: nicht gefunden");
+        model.set_update_error(None);
+        assert_eq!(model.view(now).update.status, "");
+    }
+
+    #[test]
+    fn install_hint_depends_on_the_install_method() {
+        assert!(install_hint(InstallMethod::Pacman).contains("pacman -U"));
+        assert_eq!(
+            install_hint(InstallMethod::UserLocal),
+            install_hint(InstallMethod::Unknown)
+        );
+        assert!(install_hint(InstallMethod::UserLocal).contains("README"));
+    }
+
+    #[test]
+    fn only_a_not_ignored_release_is_offered() {
+        let available = UpdateStatus::Available {
+            release: release("v0.3.0"),
+            checked_at: 1,
+        };
+        assert_eq!(available_tag(&available), Some("v0.3.0"));
+        let ignored = UpdateStatus::UpToDate {
+            checked_at: 1,
+            ignored: Some(release("v0.3.0")),
+        };
+        assert_eq!(available_tag(&ignored), None);
+        assert_eq!(available_tag(&UpdateStatus::Unknown), None);
     }
 
     #[test]

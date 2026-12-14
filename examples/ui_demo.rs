@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use state::SourceMode;
 use tray::TrayHandle;
-use ui::{CellState, RowView, Ui, UiCommand, ViewState};
+use ui::{CellState, RowView, Ui, UiCommand, UpdateView, ViewState};
 
 fn row(
     panel: &str,
@@ -82,6 +82,8 @@ fn demo_state(auto_sync: bool, autostart: bool, source_any: bool, syncs: u32) ->
         auto_sync,
         autostart,
         source_any,
+        update_check: true,
+        update: UpdateView::default(),
     }
 }
 
@@ -119,6 +121,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 UiCommand::SetAutoSync(on) => auto_sync = on,
                 UiCommand::SetSourceMode(mode) => source_any = mode == SourceMode::Any,
                 UiCommand::SetAutostart(on) => autostart = on,
+                UiCommand::SetUpdateCheck(_)
+                | UiCommand::CheckForUpdates
+                | UiCommand::OpenRelease
+                | UiCommand::IgnoreRelease => {}
                 UiCommand::ShowWindow => {
                     let _ = controller.show();
                 }

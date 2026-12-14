@@ -16,6 +16,9 @@ mod generated {
     slint::include_modules!();
 }
 
+/// The window never grows taller than this by itself (logical pixels); beyond it scrolls.
+const MAX_AUTO_HEIGHT: f32 = 900.0;
+
 /// State of one table cell (taskbar, tray or launcher of a panel).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellState {
@@ -41,6 +44,17 @@ pub struct RowView {
     pub launcher: CellState,
 }
 
+/// Update banner and status line of the window. Empty strings hide the element.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateView {
+    /// Headline of the banner; the banner is hidden when empty.
+    pub banner_title: String,
+    /// How to install the update.
+    pub banner_hint: String,
+    /// Result of the last check, e.g. "Aktuell (v0.2.0)".
+    pub status: String,
+}
+
 /// Everything the window displays. Sent as a whole on every update.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ViewState {
@@ -55,6 +69,9 @@ pub struct ViewState {
     pub autostart: bool,
     /// True: a change on any monitor counts (source mode "any").
     pub source_any: bool,
+    /// State of the "Auf Updates prüfen" switch.
+    pub update_check: bool,
+    pub update: UpdateView,
 }
 
 /// User actions, from the window as well as from the tray.
@@ -65,6 +82,14 @@ pub enum UiCommand {
     SetAutoSync(bool),
     SetSourceMode(SourceMode),
     SetAutostart(bool),
+    /// Switch the automatic update check on or off.
+    SetUpdateCheck(bool),
+    /// Look for a new release now. The result shows up in the window.
+    CheckForUpdates,
+    /// Open the page of the available release (read from the checker, not carried here).
+    OpenRelease,
+    /// Ignore the available release.
+    IgnoreRelease,
     Quit,
     /// Show (and raise) the main window.
     ShowWindow,
@@ -113,8 +138,39 @@ impl Ui {
             };
             let _ = tx.send(UiCommand::SetSourceMode(mode).into());
         });
+        let tx = commands.clone();
         window.on_autostart_toggled(move |on| {
-            let _ = commands.send(UiCommand::SetAutostart(on).into());
+            let _ = tx.send(UiCommand::SetAutostart(on).into());
+        });
+        let tx = commands.clone();
+        window.on_update_check_toggled(move |on| {
+            let _ = tx.send(UiCommand::SetUpdateCheck(on).into());
+        });
+        let tx = commands.clone();
+        window.on_check_updates(move || {
+            let _ = tx.send(UiCommand::CheckForUpdates.into());
+        });
+        let tx = commands.clone();
+        window.on_open_release(move || {
+            let _ = tx.send(UiCommand::OpenRelease.into());
+        });
+        // Content that grows (banner, table rows) must not end up behind the scroll bar: make
+        // a window that is too short taller. A user who shrinks the window is left alone,
+        // because this only runs when the needed height itself changes.
+        let weak = window.as_weak();
+        window.on_needed_height_changed(move |needed| {
+            let Some(window) = weak.upgrade() else { return };
+            let scale = window.window().scale_factor();
+            let size = window.window().size();
+            let (width, height) = (size.width as f32 / scale, size.height as f32 / scale);
+            if height < needed {
+                window
+                    .window()
+                    .set_size(slint::LogicalSize::new(width, needed.min(MAX_AUTO_HEIGHT)));
+            }
+        });
+        window.on_ignore_release(move || {
+            let _ = commands.send(UiCommand::IgnoreRelease.into());
         });
 
         Ok(Self { window })
@@ -159,6 +215,10 @@ impl UiHandle {
             window.set_auto_sync(state.auto_sync);
             window.set_autostart(state.autostart);
             window.set_source_any(state.source_any);
+            window.set_update_check(state.update_check);
+            window.set_update_banner_title(state.update.banner_title.into());
+            window.set_update_banner_hint(state.update.banner_hint.into());
+            window.set_update_status(state.update.status.into());
         })
     }
 

@@ -20,7 +20,7 @@ use crate::state::{SourceMode, State};
 use crate::watcher;
 
 /// Input of the worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
     /// The Plasma config file changed (sent by the watcher).
     ConfigChanged,
@@ -33,6 +33,10 @@ pub enum Msg {
     /// The update checker finished a successful check at this Unix time (persisted). The
     /// worker owns the state file, so the checker thread never writes it itself.
     SetLastCheck(u64),
+    /// Switch the automatic update check on or off (persisted).
+    SetUpdateCheck(bool),
+    /// Set or clear the release tag the user ignores (persisted).
+    SetIgnoredVersion(Option<String>),
     /// Stop the worker.
     Shutdown,
 }
@@ -510,6 +514,13 @@ where
         }
     }
 
+    /// Saves the state; a failure is only logged (the value stays in memory).
+    fn save_state_logged(&mut self) {
+        if let Err(e) = (self.save)(&self.state) {
+            eprintln!("kdetaskbarsync: could not save state: {e}");
+        }
+    }
+
     fn handle(&mut self, msg: Msg) -> Res<()> {
         match msg {
             Msg::ConfigChanged => {
@@ -570,9 +581,21 @@ where
                 if self.state.last_check != at {
                     self.state.last_check = at;
                     // Only logged: a lost timestamp merely brings the next check forward.
-                    if let Err(e) = (self.save)(&self.state) {
-                        eprintln!("kdetaskbarsync: could not save state: {e}");
-                    }
+                    self.save_state_logged();
+                }
+                Ok(())
+            }
+            Msg::SetUpdateCheck(on) => {
+                if self.state.update_check != on {
+                    self.state.update_check = on;
+                    self.save_state_logged();
+                }
+                Ok(())
+            }
+            Msg::SetIgnoredVersion(tag) => {
+                if self.state.ignored_version != tag {
+                    self.state.ignored_version = tag;
+                    self.save_state_logged();
                 }
                 Ok(())
             }
@@ -1564,7 +1587,7 @@ mod tests {
         let stop_after = opts.stop_after_statuses.is_some();
         let rig = rig(sim, opts);
         for m in msgs {
-            rig.tx.send(*m).expect("receiver alive");
+            rig.tx.send(m.clone()).expect("receiver alive");
         }
         if !stop_after {
             rig.tx.send(Msg::Shutdown).expect("receiver alive");
@@ -2016,6 +2039,36 @@ mod tests {
                 .last()
                 .is_some_and(|(r, _)| r.is_all_in_sync())
         );
+    }
+
+    #[test]
+    fn update_settings_are_saved_once_per_change() {
+        let sim = Fake::with_world(world());
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut opts = Opts::new(false);
+        let s = seen.clone();
+        opts.save_state = Rc::new(move |st| {
+            s.borrow_mut()
+                .push((st.update_check, st.ignored_version.clone()));
+            Ok(())
+        });
+        let tag = Some("v0.3.0".to_string());
+        let out = go(
+            &sim,
+            opts,
+            &[
+                Msg::SetUpdateCheck(false),
+                Msg::SetUpdateCheck(false),
+                Msg::SetIgnoredVersion(tag.clone()),
+                Msg::SetIgnoredVersion(tag.clone()),
+                Msg::SetIgnoredVersion(None),
+            ],
+        );
+        assert_eq!(
+            *seen.borrow(),
+            [(false, None), (false, tag), (false, None),]
+        );
+        assert!(out.errors().is_empty());
     }
 
     #[test]
