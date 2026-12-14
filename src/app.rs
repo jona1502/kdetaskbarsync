@@ -37,6 +37,8 @@ pub enum Msg {
     SetUpdateCheck(bool),
     /// Set or clear the release tag the user ignores (persisted).
     SetIgnoredVersion(Option<String>),
+    /// A notification was shown for this release tag (persisted).
+    SetNotifiedVersion(Option<String>),
     /// Stop the worker.
     Shutdown,
 }
@@ -607,6 +609,13 @@ where
             Msg::SetIgnoredVersion(tag) => {
                 if self.state.ignored_version != tag {
                     self.state.ignored_version = tag;
+                    self.save_state_logged();
+                }
+                Ok(())
+            }
+            Msg::SetNotifiedVersion(tag) => {
+                if self.state.notified_version != tag {
+                    self.state.notified_version = tag;
                     self.save_state_logged();
                 }
                 Ok(())
@@ -2117,6 +2126,29 @@ mod tests {
         // setting the same value again does not write the state file again
         let out = run(&sim, false, &[Msg::SetAutoSync(false)]);
         assert!(out.saved.is_empty());
+    }
+
+    #[test]
+    fn notified_version_is_saved_once_per_change() {
+        let sim = Fake::with_world(world());
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut opts = Opts::new(false);
+        let s = seen.clone();
+        opts.save_state = Rc::new(move |st| {
+            s.borrow_mut().push(st.notified_version.clone());
+            Ok(())
+        });
+        let tag = Some("v0.3.0".to_string());
+        let out = go(
+            &sim,
+            opts,
+            &[
+                Msg::SetNotifiedVersion(tag.clone()),
+                Msg::SetNotifiedVersion(tag.clone()),
+            ],
+        );
+        assert_eq!(*seen.borrow(), [tag]);
+        assert!(out.errors().is_empty());
     }
 
     #[test]

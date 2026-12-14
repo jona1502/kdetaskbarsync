@@ -6,13 +6,14 @@
 //! handles [`UiCommand`]s from the window, the tray and the single-instance service. Both
 //! feed the same [`Shared`] state, which pushes changes to window and tray.
 
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
 use crate::app::{self, AppEvent, AppHandle, Msg};
 use crate::instance::{self, Instance};
+use crate::notify;
 use crate::state::{SourceMode, State};
 use crate::tray::TrayHandle;
 use crate::ui::{Ui, UiCommand, UiHandle, ViewState};
@@ -33,6 +34,10 @@ struct Pushed {
     auto_sync: Option<bool>,
     source_any: Option<bool>,
     update_tag: Option<String>,
+    /// Release tag the user ignored, for the notification decision.
+    ignored: Option<String>,
+    /// Release tag a notification was already shown for.
+    notified: Option<String>,
 }
 
 struct Inner {
@@ -51,15 +56,22 @@ struct Shared {
     /// Running version (text) and install method, for the update banner.
     installed: String,
     install_method: InstallMethod,
+    /// To the worker, which persists the notified tag. Set once after the worker started.
+    to_worker: OnceLock<Sender<Msg>>,
 }
 
 impl Shared {
-    fn new(model: ViewModel, ui: UiHandle, tray: Option<TrayHandle>) -> Self {
+    fn new(model: ViewModel, ui: UiHandle, tray: Option<TrayHandle>, state: &State) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 model,
-                pushed: Pushed::default(),
+                pushed: Pushed {
+                    ignored: state.ignored_version.clone(),
+                    notified: state.notified_version.clone(),
+                    ..Pushed::default()
+                },
             }),
+            to_worker: OnceLock::new(),
             ui,
             tray,
             updater: OnceLock::new(),
@@ -111,11 +123,47 @@ impl Shared {
             });
     }
 
+    fn set_ignored(&self, tag: Option<String>) {
+        self.lock().pushed.ignored = tag;
+    }
+
+    /// Shows a desktop notification once per release. Marks the tag as notified at once (also
+    /// when the notification server is missing), so a failure is not retried every refresh.
+    fn notify_if_due(&self, inner: &mut Inner, status: &UpdateStatus) {
+        let pushed = &mut inner.pushed;
+        let Some(tag) = notify::should_notify(
+            status,
+            pushed.ignored.as_deref(),
+            pushed.notified.as_deref(),
+            inner.model.update_check(),
+        ) else {
+            return;
+        };
+        let UpdateStatus::Available { release, .. } = status else {
+            return;
+        };
+        pushed.notified = Some(tag.clone());
+        if let Some(to_worker) = self.to_worker.get() {
+            let _ = to_worker.send(Msg::SetNotifiedVersion(Some(tag)));
+        }
+        let url = release.url.clone();
+        let result = notify::spawn(release, &self.installed, self.install_method, move || {
+            if let Err(e) = update::open_url(&url) {
+                eprintln!("kdetaskbarsync: cannot open the release page: {e}");
+            }
+        });
+        if let Err(e) = result {
+            eprintln!("kdetaskbarsync: could not start the notification thread: {e}");
+        }
+    }
+
     fn push(&self, inner: &mut Inner) {
         if let Some(updater) = self.updater.get() {
+            let status = updater.status();
             inner
                 .model
-                .set_update(&updater.status(), &self.installed, self.install_method);
+                .set_update(&status, &self.installed, self.install_method);
+            self.notify_if_due(inner, &status);
         }
         let view = inner.model.view(SystemTime::now());
         if inner.pushed.view.as_ref() != Some(&view) {
@@ -215,6 +263,7 @@ fn dispatch(
                 };
                 if let (Some(tag), Some(updater)) = (tag, &updater) {
                     let _ = to_worker.send(Msg::SetIgnoredVersion(Some(tag.clone())));
+                    shared.set_ignored(Some(tag.clone()));
                     updater.set_ignored(Some(tag));
                     shared.update_forced(|m| m.set_update_error(None));
                     shared.refresh_soon();
@@ -301,7 +350,7 @@ pub fn run() -> u8 {
     let mut model = ViewModel::new(state.auto_sync, crate::autostart::is_enabled());
     model.apply(AppEvent::SourceMode(state.source_mode));
     model.set_update_check(state.update_check);
-    let shared = Arc::new(Shared::new(model, ui.handle(), tray.clone()));
+    let shared = Arc::new(Shared::new(model, ui.handle(), tray.clone(), &state));
     shared.refresh();
 
     let observer = {
@@ -325,6 +374,8 @@ pub fn run() -> u8 {
     // The checker only reports successful checks; the worker owns and saves the state file.
     // Kept until the end of `run`: dropping the last handle ends the thread.
     let to_worker = worker.sender();
+    // Cannot fail: set once, before the checker (which triggers notifications) exists.
+    let _ = shared.to_worker.set(to_worker.clone());
     let _updater = start_update_checker(&state_for_updater, move |at| {
         // A send only fails once the worker has ended (shutdown).
         let _ = to_worker.send(Msg::SetLastCheck(at));

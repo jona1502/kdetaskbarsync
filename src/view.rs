@@ -194,6 +194,10 @@ impl ViewModel {
     }
 
     /// Records the state of the "Auf Updates prüfen" switch.
+    pub fn update_check(&self) -> bool {
+        self.update_check
+    }
+
     pub fn set_update_check(&mut self, on: bool) {
         self.update_check = on;
     }
