@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use state::SourceMode;
 use tray::TrayHandle;
-use ui::{CellState, RowView, Ui, UiCommand, ViewState};
+use ui::{CellState, RowView, Ui, UiCommand, UpdateView, ViewState};
 
 fn row(
     panel: &str,
@@ -82,6 +82,8 @@ fn demo_state(auto_sync: bool, autostart: bool, source_any: bool, syncs: u32) ->
         auto_sync,
         autostart,
         source_any,
+        update_check: true,
+        update: UpdateView::default(),
     }
 }
 

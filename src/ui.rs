@@ -66,6 +66,9 @@ pub struct ViewState {
     pub autostart: bool,
     /// True: a change on any monitor counts (source mode "any").
     pub source_any: bool,
+    /// State of the "Auf Updates prüfen" switch.
+    pub update_check: bool,
+    pub update: UpdateView,
 }
 
 /// User actions, from the window as well as from the tray.
@@ -170,6 +173,10 @@ impl UiHandle {
             window.set_auto_sync(state.auto_sync);
             window.set_autostart(state.autostart);
             window.set_source_any(state.source_any);
+            window.set_update_check(state.update_check);
+            window.set_update_banner_title(state.update.banner_title.into());
+            window.set_update_banner_hint(state.update.banner_hint.into());
+            window.set_update_status(state.update.status.into());
         })
     }
 

@@ -83,7 +83,6 @@ fn describe_error(text: &str) -> String {
 }
 
 /// Hint under the update banner, depending on how the app was installed.
-#[allow(dead_code)] // used once the model holds the update status
 pub fn install_hint(method: InstallMethod) -> &'static str {
     match method {
         InstallMethod::Pacman => {
@@ -96,7 +95,6 @@ pub fn install_hint(method: InstallMethod) -> &'static str {
 }
 
 /// The newer, not ignored release (its tag), if any. This is what the tray entry offers.
-#[allow(dead_code)] // used once the model holds the update status
 pub fn available_tag(status: &UpdateStatus) -> Option<&str> {
     match status {
         UpdateStatus::Available { release, .. } => Some(release.tag.as_str()),
@@ -106,7 +104,6 @@ pub fn available_tag(status: &UpdateStatus) -> Option<&str> {
 
 /// Maps the checker status to the banner and the status line of the window.
 /// `installed` is the running version without `v`, e.g. `0.2.0`.
-#[allow(dead_code)] // used once the model holds the update status
 pub fn update_view(status: &UpdateStatus, installed: &str, method: InstallMethod) -> UpdateView {
     match status {
         UpdateStatus::Unknown => UpdateView::default(),
@@ -152,6 +149,13 @@ pub struct ViewModel {
     last_source: Option<(String, String)>,
     /// Hint for the user (e.g. a conflict), shown in the message line.
     notice: Option<String>,
+    update_check: bool,
+    /// Banner and status line derived from the checker status.
+    update: UpdateView,
+    /// Tag of the newer, not ignored release (offered by the tray entry).
+    update_tag: Option<String>,
+    /// Failure of an update action (opening the release page), shown in the status line.
+    update_error: Option<String>,
 }
 
 impl ViewModel {
@@ -187,6 +191,31 @@ impl ViewModel {
                 source.map(|(panel, screen)| (panel.to_string(), screen.to_string())),
             ),
         }
+    }
+
+    /// Records the state of the "Auf Updates prüfen" switch.
+    #[allow(dead_code)] // wired up by the update UI
+    pub fn set_update_check(&mut self, on: bool) {
+        self.update_check = on;
+    }
+
+    /// Takes over what the update checker currently knows.
+    #[allow(dead_code)] // wired up by the update UI
+    pub fn set_update(&mut self, status: &UpdateStatus, installed: &str, method: InstallMethod) {
+        self.update = update_view(status, installed, method);
+        self.update_tag = available_tag(status).map(str::to_owned);
+    }
+
+    /// Sets or clears the failure of an update action; it replaces the status line.
+    #[allow(dead_code)] // wired up by the update UI
+    pub fn set_update_error(&mut self, error: Option<String>) {
+        self.update_error = error;
+    }
+
+    /// Tag of the newer, not ignored release, if any.
+    #[allow(dead_code)] // wired up by the update UI
+    pub fn update_tag(&self) -> Option<&str> {
+        self.update_tag.as_deref()
     }
 
     pub fn auto_sync(&self) -> bool {
@@ -258,6 +287,14 @@ impl ViewModel {
             auto_sync: self.auto_sync,
             autostart: self.autostart,
             source_any: self.source_mode == SourceMode::Any,
+            update_check: self.update_check,
+            update: UpdateView {
+                status: self
+                    .update_error
+                    .clone()
+                    .unwrap_or_else(|| self.update.status.clone()),
+                ..self.update.clone()
+            },
         }
     }
 
@@ -357,6 +394,30 @@ mod tests {
         let v = update_view(&UpdateStatus::Failed("offline".into()), "0.2.0", m);
         assert_eq!(v.status, "Prüfung fehlgeschlagen: offline");
         assert_eq!(v.banner_title, "");
+    }
+
+    #[test]
+    fn model_shows_update_state_and_action_errors() {
+        let mut model = ViewModel::new(true, false);
+        let now = SystemTime::UNIX_EPOCH;
+        assert!(!model.view(now).update_check);
+        model.set_update_check(true);
+        model.set_update(
+            &UpdateStatus::Available {
+                release: release("v0.3.0"),
+                checked_at: 1,
+            },
+            "0.2.0",
+            InstallMethod::Pacman,
+        );
+        let view = model.view(now);
+        assert!(view.update_check);
+        assert!(view.update.banner_title.contains("v0.3.0"));
+        assert_eq!(model.update_tag(), Some("v0.3.0"));
+        model.set_update_error(Some("xdg-open: nicht gefunden".into()));
+        assert_eq!(model.view(now).update.status, "xdg-open: nicht gefunden");
+        model.set_update_error(None);
+        assert_eq!(model.view(now).update.status, "");
     }
 
     #[test]

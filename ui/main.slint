@@ -33,7 +33,6 @@ export component MainWindow inherits Window {
     title: "KDE Taskbar Sync";
     min-width: 520px;
     preferred-width: 560px;
-    min-height: 340px;
 
     in property <string> master-label;
     in property <[RowData]> rows;
@@ -44,11 +43,21 @@ export component MainWindow inherits Window {
     in-out property <bool> auto-sync;
     in-out property <bool> autostart;
     in-out property <bool> source-any;
+    in-out property <bool> update-check;
+    // Empty banner title hides the update banner.
+    in property <string> update-banner-title;
+    in property <string> update-banner-hint;
+    // Empty string hides the result line of the update check.
+    in property <string> update-status;
 
     callback sync-now();
     callback auto-sync-toggled(bool);
     callback source-any-toggled(bool);
     callback autostart-toggled(bool);
+    callback update-check-toggled(bool);
+    callback check-updates();
+    callback open-release();
+    callback ignore-release();
 
     // Column widths shared by header and rows.
     property <length> col-panel: 60px;
@@ -59,6 +68,41 @@ export component MainWindow inherits Window {
     VerticalLayout {
         padding: 16px;
         spacing: 10px;
+
+        if root.update-banner-title != "": Rectangle {
+            background: #d9822b.transparentize(0.85);
+            border-color: #d9822b;
+            border-width: 1px;
+            border-radius: 4px;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+
+                Text {
+                    text: root.update-banner-title;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.update-banner-hint;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Button {
+                        text: "Ansehen";
+                        primary: true;
+                        clicked => { root.open-release(); }
+                    }
+                    Button {
+                        text: "Ignorieren";
+                        clicked => { root.ignore-release(); }
+                    }
+                }
+            }
+        }
 
         Text {
             text: root.master-label;
@@ -122,6 +166,25 @@ export component MainWindow inherits Window {
             text: "Mit Plasma starten";
             checked <=> root.autostart;
             toggled => { root.autostart-toggled(self.checked); }
+        }
+
+        CheckBox {
+            text: "Auf Updates prüfen";
+            checked <=> root.update-check;
+            toggled => { root.update-check-toggled(self.checked); }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button {
+                text: "Nach Updates suchen";
+                clicked => { root.check-updates(); }
+            }
+            if root.update-status != "": Text {
+                text: root.update-status;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
         }
 
         // Absorbs spare vertical space so content stays at the top.
