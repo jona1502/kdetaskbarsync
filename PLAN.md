@@ -181,9 +181,9 @@ Entscheidungen:
 
 Tasks:
 - [x] Spike: Schreibtest live (`addWidget`, `w.index`, verschachtelte Config, `remove`); Ergebnisse in `docs/systemmonitor-findings.md`
-- [x] Verschachtelte Config-Gruppen in `sync.js`, `config.rs` und Mock (gelesen und geschrieben nur mit `var WATCH_NESTED = true;`; die App setzt das Flag noch nicht, dafür fehlt der Instanz-Ordinal)
+- [x] Verschachtelte Config-Gruppen in `sync.js`, `config.rs` und Mock (gelesen und geschrieben nur mit `var WATCH_NESTED = true;`; die App setzt das Flag seit dem logischen Schlüssel in jedem Script)
 - [x] Instanz-Ordinal pro Widget im Skript (`instance` in jedem Widget-Ergebnis, nach `w.index` geordnet)
-- [ ] Planner und Snapshot mit logischem Schlüssel `type#n` (Snapshot v2 mit Migration)
+- [x] Planner und Snapshot mit logischem Schlüssel `type#n` (Snapshot v2 mit Migration)
 - [ ] Fehlende Widgets anlegen und positionieren (`Action::Add`), angelegte Widgets im Snapshot vermerken
 - [ ] Vom Sync angelegte Widgets entfernen, wenn sie auf dem Master gelöscht wurden
 - [ ] UI: zusammengefasste Spalte „Monitor“
@@ -207,6 +207,7 @@ Tasks:
 
 ## Offene Punkte / Risiken
 
+- **Instanz-Ordinal verschiebt sich:** Wer auf einem Panel ein Widget desselben Typs umsortiert, einfügt oder entfernt, verschiebt die Ordinale (`type#n`). Das sieht aus, als hätte sich jede Instanz geändert, und der Sync gleicht die verschobenen Instanzen an die alten Ordinale an.
 - **Speicherverzögerung:** Gemessen: plasmashell ersetzt die appletsrc atomar ca. 20–30 ms nach `writeConfig`. inotify auf dem Verzeichnis (atomarer Austausch = neuer Inode) genügt, kein Polling nötig.
 - **Reorder-Quirk:** Ein einfaches Schreiben einer umsortierten Launcher-Liste wirkt nicht live. `sync.js` wendet eine reine Umsortierung deshalb per Live-Methode an (Liste leeren, neu schreiben, `showOnlyMinimized` umschalten und zurücksetzen, ein Aufruf, ca. 50–130 ms). Der alte Zwei-Schritt mit 10 s Pause ist entfernt. Siehe [docs/phase0-findings.md](docs/phase0-findings.md).
 - **Fehlende Trays:** Die Trays auf Screen 1 und 2 sind während Phase 0 verschwunden (Ursache unbekannt). Der Tray-Schreibpfad ist ungetestet.

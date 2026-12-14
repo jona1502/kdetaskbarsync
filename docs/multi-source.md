@@ -10,7 +10,7 @@ Egal auf welchem Monitor man in der Taskleiste anheftet, löst oder umsortiert (
 
 Die appletsrc ist eine Datei für alle Panels, inotify sagt also nicht, welches Panel sich geändert hat.
 
-**Snapshot** des letzten übereinstimmenden Stands pro Widget-Typ in `~/.local/state/kdetaskbarsync/snapshot.json`:
+**Snapshot** des letzten übereinstimmenden Stands pro logischem Widget-Schlüssel `type#n` (Plugin-ID plus Instanz-Ordinal des Widgets unter den Widgets desselben Typs auf seinem Panel, nach Layout-Position; Version 2, ein Snapshot der Version 1 mit Schlüsseln pro Typ wird beim Laden im Speicher zu `type#0`, ohne die Datei zu schreiben) in `~/.local/state/kdetaskbarsync/snapshot.json`:
 - canonical config (Vergleichsform, siehe unten)
 - member widget ids (Widgets, die beim letzten Sync dabei waren)
 - `pending`-Flag
@@ -57,7 +57,7 @@ Später optional: 3-Wege-Merge, Konflikt-Buttons, Backup.
 - Snapshot erst nach **verifiziertem** Sync aktualisieren.
 - Kürzlich beschriebene Ziele (~3 s) sind keine Quelle: In-Memory `last_seen`/`last_synced` mit ~3 s Settle-Fenster gegen Echos.
 - **Write-ahead `pending`:** Bricht die App während eines Reorders ab, erscheint das beim nächsten Start nicht als Konflikt.
-- **Flip-Flop-Schutz:** Wechselt die Quelle ≥4× in 30 s, stoppt der Auto-Sync für diesen Typ.
+- **Flip-Flop-Schutz:** Wechselt die Quelle ≥4× in 30 s, stoppt der Auto-Sync für diesen Schlüssel (`type#n`).
 
 ## Trigger und Latenz
 
