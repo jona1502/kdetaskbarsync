@@ -56,6 +56,8 @@ pub struct State {
     pub update_check: bool,
     /// Release tag the user chose to ignore, e.g. `v0.3.0`.
     pub ignored_version: Option<String>,
+    /// Release tag a desktop notification was already shown for.
+    pub notified_version: Option<String>,
     /// Unix seconds of the last successful update check, 0 = never.
     pub last_check: u64,
 }
@@ -68,6 +70,7 @@ impl Default for State {
             poll_ms: DEFAULT_POLL_MS,
             update_check: true,
             ignored_version: None,
+            notified_version: None,
             last_check: 0,
         }
     }
@@ -124,6 +127,9 @@ impl State {
         if let Some(tag) = &self.ignored_version {
             text.push_str(&format!("ignored_version={tag}\n"));
         }
+        if let Some(tag) = &self.notified_version {
+            text.push_str(&format!("notified_version={tag}\n"));
+        }
         crate::fsutil::write_atomic(path, text.as_bytes())
     }
 
@@ -161,6 +167,13 @@ impl State {
                         state.ignored_version = None;
                     } else if !value.chars().any(char::is_whitespace) {
                         state.ignored_version = Some(value.to_string());
+                    }
+                }
+                "notified_version" => {
+                    if value.is_empty() {
+                        state.notified_version = None;
+                    } else if !value.chars().any(char::is_whitespace) {
+                        state.notified_version = Some(value.to_string());
                     }
                 }
                 "last_check" => {
@@ -288,6 +301,7 @@ mod tests {
         let st = State::parse("auto_sync=false\nsource_mode=primary\npoll_ms=1000\n");
         assert!(st.update_check);
         assert_eq!(st.ignored_version, None);
+        assert_eq!(st.notified_version, None);
         assert_eq!(st.last_check, 0);
     }
 
@@ -298,7 +312,8 @@ mod tests {
         for ignored in [None, Some("v0.3.0".to_string())] {
             let st = State {
                 update_check: false,
-                ignored_version: ignored,
+                ignored_version: ignored.clone(),
+                notified_version: ignored.map(|t| t + "-n"),
                 last_check: 1_765_000_000,
                 ..State::default()
             };
@@ -319,5 +334,9 @@ mod tests {
         assert!(!st.auto_sync);
         assert_eq!(State::parse("last_check=abc\n").last_check, 0);
         assert_eq!(State::parse("ignored_version=\n").ignored_version, None);
+        assert_eq!(
+            State::parse("notified_version=v1 beta\n").notified_version,
+            None
+        );
     }
 }
