@@ -3,9 +3,6 @@
 //! Pure logic (version parsing, release parsing, install method detection) plus a thin `curl`
 //! based fetch. No threads, no UI.
 
-// Wired up in a later task.
-#![allow(dead_code)]
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -104,6 +101,7 @@ pub fn newer_than(release: &Release, current: Version) -> bool {
 }
 
 /// How this binary was most likely installed (decides how an update can be applied).
+#[allow(dead_code)] // used by the update UI (next task)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallMethod {
     /// Under `/usr/`: owned by the package manager.
@@ -115,6 +113,7 @@ pub enum InstallMethod {
 }
 
 /// Classifies an executable path. Pure, so it can be tested without touching the system.
+#[allow(dead_code)] // used by the update UI (next task)
 pub fn install_method_for(exe: &Path, home: Option<&Path>) -> InstallMethod {
     if exe.starts_with("/usr/") {
         return InstallMethod::Pacman;
@@ -128,6 +127,7 @@ pub fn install_method_for(exe: &Path, home: Option<&Path>) -> InstallMethod {
 }
 
 /// Classifies the running executable.
+#[allow(dead_code)] // used by the update UI (next task)
 pub fn install_method() -> InstallMethod {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     match std::env::current_exe() {

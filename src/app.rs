@@ -30,6 +30,9 @@ pub enum Msg {
     SetAutoSync(bool),
     /// Choose whether any monitor or only the primary one is the source (persisted).
     SetSourceMode(SourceMode),
+    /// The update checker finished a successful check at this Unix time (persisted). The
+    /// worker owns the state file, so the checker thread never writes it itself.
+    SetLastCheck(u64),
     /// Stop the worker.
     Shutdown,
 }
@@ -562,6 +565,16 @@ where
                 } else {
                     Ok(())
                 }
+            }
+            Msg::SetLastCheck(at) => {
+                if self.state.last_check != at {
+                    self.state.last_check = at;
+                    // Only logged: a lost timestamp merely brings the next check forward.
+                    if let Err(e) = (self.save)(&self.state) {
+                        eprintln!("kdetaskbarsync: could not save state: {e}");
+                    }
+                }
+                Ok(())
             }
             Msg::Shutdown => Err(Stop::Shutdown),
         }
@@ -2014,6 +2027,33 @@ mod tests {
         // setting the same value again does not write the state file again
         let out = run(&sim, false, &[Msg::SetAutoSync(false)]);
         assert!(out.saved.is_empty());
+    }
+
+    #[test]
+    fn last_check_is_saved_with_the_rest_of_the_state() {
+        let sim = Fake::with_world(world());
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut opts = Opts::new(false);
+        let s = seen.clone();
+        opts.save_state = Rc::new(move |st| {
+            s.borrow_mut().push((st.auto_sync, st.last_check));
+            Ok(())
+        });
+        let out = go(
+            &sim,
+            opts,
+            &[
+                Msg::SetLastCheck(1_765_000_000),
+                Msg::SetLastCheck(1_765_000_000),
+                Msg::SetAutoSync(true),
+            ],
+        );
+        // Saved once for the timestamp (the same value again is a no-op); the later save keeps it.
+        assert_eq!(
+            *seen.borrow(),
+            [(false, 1_765_000_000), (true, 1_765_000_000)]
+        );
+        assert!(out.errors().is_empty());
     }
 
     #[test]
