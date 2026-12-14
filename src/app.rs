@@ -1441,6 +1441,7 @@ mod tests {
                 auto_sync: opts.auto_sync,
                 source_mode: opts.mode,
                 poll_ms: opts.poll_ms,
+                ..State::default()
             },
             Persist {
                 snapshot: opts.snapshot,
