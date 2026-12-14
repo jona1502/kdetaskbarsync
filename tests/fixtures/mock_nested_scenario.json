@@ -132,7 +132,11 @@
       "Appearance": {
        "keys": {
         "chartFace": "org.kde.ksysguard.piechart",
-        "title": "RAM"
+        "title": "RAM",
+        "launchers": "applications:a.desktop?iconData=1",
+        "showOnlyMinimized": "false",
+        "extraItems": "b,a",
+        "favoritesPortedToKAstats": "true"
        }
       },
       "Sensors": {

@@ -680,6 +680,7 @@ mod tests {
             verified_in_sync: None,
             reorder_only_keys: None,
             unresolved_keys: None,
+            repaired_keys: None,
             error: None,
             config: c.cloned(),
             canon: c.map(Config::canon),
