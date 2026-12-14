@@ -13,6 +13,7 @@ mod config;
 mod fsutil;
 mod icons;
 mod instance;
+mod notify;
 mod planner;
 mod plasma;
 mod snapshot;
