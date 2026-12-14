@@ -73,7 +73,7 @@ Sync-Liste:
 - `org.kde.plasma.kickoff`, `org.kde.plasma.kicker`, `org.kde.plasma.kickerdash`: der Anwendungsstarter (Startmenü-Button), z. B. eigenes `icon`, `systemFavorites` (geordnet: Reihenfolge der Buttons). Verglichen wird wie bei icontasks/taskmanager nur mit Widgets desselben Typs, und nur die Gruppe `[General]` (die Gruppe `[Shortcuts]` mit dem globalen Alt+F1 bleibt unberührt). `favoritesPortedToKAstats` ist eine interne Migrationsmarke und wird weder verglichen noch geschrieben. Das Live-Umsortieren gilt weiter nur für die Taskleiste.
 
 Was nicht gemacht wird:
-- Fehlende Widgets werden nicht hinzugefügt.
+- Fehlende Widgets werden nicht hinzugefügt. Ausnahme ab Phase 6: Widget-Typen aus einer Whitelist (vorerst nur `org.kde.plasma.systemmonitor`).
 - Panel-Layout, Höhe usw. werden nicht angefasst.
 - Die eigenen Einstellungen der Tray-Unter-Widgets (Batterie, Zwischenablage …) werden vorerst nicht geklont.
 
@@ -116,6 +116,7 @@ src/
   instance.rs   Einzelinstanz über den D-Bus-Namen io.github.jona1502.KdeTaskbarSync
   autostart.rs  .desktop-Eintrag anlegen/entfernen
   state.rs      Auto-Sync-Zustand speichern
+  update.rs     Update-Check gegen GitHub-Releases (geplant, Phase 7)
 ui/
   main.slint    Fenster
 ```
@@ -169,6 +170,40 @@ Design: [docs/multi-source.md](docs/multi-source.md)
 - [ ] Tray-Icon über `IconThemePath`
 - [ ] Wayland `app_id`
 - [ ] Paketierung
+
+### Phase 6 – Systemmonitor-Widgets syncen
+Entscheidungen:
+- Fehlende Widgets aus einer Whitelist (vorerst nur `org.kde.plasma.systemmonitor`) werden auf den anderen Panels angelegt. Kein allgemeiner Layout-Sync.
+- Zuordnung mehrerer Widgets desselben Typs über ihre Reihenfolge im Panel (`w.index`): logischer Schlüssel `type#n`, nicht die Widget-ID.
+- Position relativ zum Nachbarn im Master-Panel (z. B. direkt hinter der Taskleiste), gesetzt über `w.index`; `AppletOrder` wird nie direkt geschrieben.
+- Config in verschachtelten Gruppen (`Appearance`, `Sensors`, `SensorColors`, `SensorLabels`, `<faceId>/General`, `FaceGrid/*`) wird als flache Schlüssel `Gruppe/Untergruppe/key` modelliert. Werte in verschachtelten Gruppen werden immer als String gelesen, verglichen und geschrieben (`highPrioritySensorIds` ist ein JSON-String). Nicht gesynct: `ConfigDialog`, `popupWidth`, `popupHeight`, `CurrentPreset`.
+- Entfernt werden nur Widgets, die der Sync selbst angelegt hat, und nur, wenn das Gegenstück auf dem Master gelöscht wurde. Eigene Widgets des Users werden nie entfernt.
+
+Tasks:
+- [ ] Spike: Schreibtest live (`addWidget`, `w.index`, verschachtelte Config, `remove`); Ergebnisse in `docs/systemmonitor-findings.md`
+- [ ] Verschachtelte Config-Gruppen in `sync.js`, `config.rs` und Mock
+- [ ] Instanz-Ordinal pro Widget im Skript
+- [ ] Planner und Snapshot mit logischem Schlüssel `type#n` (Snapshot v2 mit Migration)
+- [ ] Fehlende Widgets anlegen und positionieren (`Action::Add`), angelegte Widgets im Snapshot vermerken
+- [ ] Vom Sync angelegte Widgets entfernen, wenn sie auf dem Master gelöscht wurden
+- [ ] UI: zusammengefasste Spalte „Monitor“
+- [ ] Doku
+
+### Phase 7 – Update-Check
+Entscheidungen:
+- Version 1 benachrichtigt nur und installiert nichts. Abfrage `https://api.github.com/repos/jona1502/kdetaskbarsync/releases/latest` per `curl`-Unterprozess (keine neue Crate), Versionsvergleich von Hand.
+- Prüfung 60 s nach dem Start, danach alle 24 h; abschaltbar; „diese Version ignorieren“. Offline: still, nur Log.
+- Installationen unter `/usr` (pacman) werden nie angefasst; die App verweist auf das Release.
+- Selbst-Update für `~/.local/bin` erst später, wenn Releases ein Binär-Asset mit Prüfsumme haben.
+
+Tasks:
+- [ ] `src/update.rs`: Abruf, Parsing, Versionsvergleich, Installationsart
+- [ ] Update-Felder in `state.rs`
+- [ ] Update-Thread mit manuellem Auslöser
+- [ ] UI: Tray-Eintrag, Banner, Schalter „Auf Updates prüfen“
+- [ ] Desktop-Benachrichtigung (einmal pro Version)
+- [ ] Doku
+- [ ] Optional: Release-Binary und Selbst-Update
 
 ## Offene Punkte / Risiken
 
