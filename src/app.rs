@@ -1225,6 +1225,7 @@ mod tests {
             screen: w.screen,
             widget_type: w.ty.to_string(),
             widget: Some(w.widget),
+            instance: None,
             status,
             changed_keys: vec![],
             diff_keys: (status == Status::Differs).then(|| vec!["launchers".to_string()]),
@@ -1283,6 +1284,7 @@ mod tests {
                         screen: w.screen,
                         widget_type: w.ty.to_string(),
                         widget: w.widget,
+                        instance: None,
                         fp: w.config.canon().fp(),
                     })
                     .collect(),
