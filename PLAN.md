@@ -180,7 +180,7 @@ Entscheidungen:
 - Entfernt werden nur Widgets, die der Sync selbst angelegt hat, und nur, wenn das Gegenstück auf dem Master gelöscht wurde. Eigene Widgets des Users werden nie entfernt.
 
 Tasks:
-- [ ] Spike: Schreibtest live (`addWidget`, `w.index`, verschachtelte Config, `remove`); Ergebnisse in `docs/systemmonitor-findings.md`
+- [x] Spike: Schreibtest live (`addWidget`, `w.index`, verschachtelte Config, `remove`); Ergebnisse in `docs/systemmonitor-findings.md`
 - [ ] Verschachtelte Config-Gruppen in `sync.js`, `config.rs` und Mock
 - [ ] Instanz-Ordinal pro Widget im Skript
 - [ ] Planner und Snapshot mit logischem Schlüssel `type#n` (Snapshot v2 mit Migration)
@@ -197,7 +197,7 @@ Entscheidungen:
 - Selbst-Update für `~/.local/bin` erst später, wenn Releases ein Binär-Asset mit Prüfsumme haben.
 
 Tasks:
-- [ ] `src/update.rs`: Abruf, Parsing, Versionsvergleich, Installationsart
+- [x] `src/update.rs`: Abruf, Parsing, Versionsvergleich, Installationsart
 - [ ] Update-Felder in `state.rs`
 - [ ] Update-Thread mit manuellem Auslöser
 - [ ] UI: Tray-Eintrag, Banner, Schalter „Auf Updates prüfen“
