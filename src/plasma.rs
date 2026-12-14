@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use zbus::blocking::Connection;
 
 use crate::config::{Canon, Config, Desired};
@@ -136,6 +136,26 @@ pub struct ScriptInput {
     pub expect: Option<BTreeMap<u32, String>>,
     /// `var TARGETS`: panel ids the script may write to; `Some(vec![])` forbids all writes.
     pub targets: Option<Vec<u32>>,
+    /// `var ADD`: widgets to create before the normal writes (sync mode only). Their config
+    /// comes from `desired[key]`, so `desired` must carry every `AddRequest::key`.
+    pub add: Option<Vec<AddRequest>>,
+}
+
+/// One widget the script is asked to create (an entry of `var ADD`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AddRequest {
+    /// The panel that gets the widget.
+    pub panel: u32,
+    /// Plasma applet plugin id; the script only creates the types of its `ADD_TYPES`.
+    #[serde(rename = "type")]
+    pub widget_type: String,
+    /// Instance ordinal the new widget must get: the number of widgets of the type the panel
+    /// has, so the requests of a panel are listed in ascending order.
+    pub instance: u32,
+    /// Logical key `type#instance`: the `desired` entry the widget is configured from.
+    pub key: String,
+    /// The panel whose layout is the model: the new widget goes behind the same neighbour.
+    pub from: u32,
 }
 
 /// Serialises `value` as a JS literal that is safe to embed in a script: valid JSON, with the
@@ -153,7 +173,7 @@ fn js_literal<T: serde::Serialize>(value: &T) -> Result<String, serde_json::Erro
 /// planner and `DESIRED` are keyed by logical key `type#n`, so instances are never equalised.
 const WATCH_NESTED_LINE: &str = "var WATCH_NESTED = true;\n";
 
-/// Builds the full script: the `var MODE` line, the optional `DESIRED`/`EXPECT`/`TARGETS`
+/// Builds the full script: the `var MODE` line, the optional `DESIRED`/`EXPECT`/`TARGETS`/`ADD`
 /// lines (one line each), `var WATCH_NESTED = true;`, then `sync.js`.
 fn build_script(mode: Mode, input: &ScriptInput) -> Result<String, serde_json::Error> {
     let mut script = format!("var MODE = \"{}\";\n", mode.as_str());
@@ -165,6 +185,9 @@ fn build_script(mode: Mode, input: &ScriptInput) -> Result<String, serde_json::E
     }
     if let Some(targets) = &input.targets {
         script.push_str(&format!("var TARGETS = {};\n", js_literal(targets)?));
+    }
+    if let Some(add) = &input.add {
+        script.push_str(&format!("var ADD = {};\n", js_literal(add)?));
     }
     script.push_str(WATCH_NESTED_LINE);
     script.push_str(SYNC_JS);
@@ -240,6 +263,35 @@ pub struct WidgetResult {
     /// The widget differs but its panel is not in `TARGETS`, so it was not written.
     #[serde(default)]
     pub not_targeted: bool,
+}
+
+/// Outcome of one `ADD` entry (sync mode): `added` of the [`Report`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Added {
+    pub panel: u32,
+    /// Logical key `type#n` that was requested.
+    pub key: String,
+    /// Id of the new widget, also when a later step failed (it must not be orphaned); `None`
+    /// if nothing was created.
+    #[serde(default)]
+    pub widget: Option<u32>,
+    /// Layout position of the new widget after positioning.
+    #[serde(default)]
+    pub index: Option<i32>,
+    /// How it was placed: `anchor` (behind the model's neighbour), `taskmanager` (fallback) or
+    /// `end` (left where plasma put it).
+    #[serde(default)]
+    pub positioned: Option<String>,
+    /// Nested keys that had to be rewritten (see [`WidgetResult::repaired_keys`]).
+    #[serde(default)]
+    pub repaired_keys: Option<Vec<String>>,
+    /// The new widget was re-read and matches the desired config.
+    #[serde(default)]
+    pub verified_in_sync: Option<bool>,
+    /// Why the entry was refused or what failed.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// One entry of an [`FpReport`]: a participant widget and its fingerprint.
@@ -324,6 +376,9 @@ pub struct Report {
     pub skipped: Vec<Skipped>,
     #[serde(default)]
     pub errors: Vec<String>,
+    /// Outcome of every `ADD` entry, in request order (sync mode with `ADD` only).
+    #[serde(default)]
+    pub added: Vec<Added>,
 }
 
 impl Report {
@@ -334,7 +389,7 @@ impl Report {
 }
 
 /// Widget plugin ids that make up the "taskbar" column (either task manager flavour).
-const TASKBAR_TYPES: [&str; 2] = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager"];
+pub const TASKBAR_TYPES: [&str; 2] = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager"];
 const TRAY_TYPE: &str = "org.kde.plasma.systemtray";
 /// Widget plugin ids that make up the "launcher" column (the start menu button, any flavour).
 const LAUNCHER_TYPES: [&str; 3] = [
@@ -947,6 +1002,7 @@ mod tests {
             desired: Some(one_desired("v")),
             expect: Some(BTreeMap::from([(7, "{}".to_string())])),
             targets: Some(vec![104, 79]),
+            add: None,
         };
         let script = build(Mode::Sync, &input);
         let lines: Vec<&str> = script.lines().take(4).collect();
@@ -967,6 +1023,51 @@ mod tests {
         assert!(script.starts_with("var MODE = \"status\";\nvar TARGETS = [];\n"));
         let prelude = &script[..script.len() - SYNC_JS.len()];
         assert!(!prelude.contains("DESIRED") && !prelude.contains("EXPECT"));
+    }
+
+    #[test]
+    fn add_line_follows_targets_and_precedes_the_nested_flag() {
+        let input = ScriptInput {
+            targets: Some(vec![104]),
+            add: Some(vec![AddRequest {
+                panel: 104,
+                widget_type: "org.kde.plasma.systemmonitor".into(),
+                instance: 1,
+                key: "org.kde.plasma.systemmonitor#1".into(),
+                from: 179,
+            }]),
+            ..ScriptInput::default()
+        };
+        let script = build(Mode::Sync, &input);
+        let lines: Vec<&str> = script.lines().take(4).collect();
+        assert_eq!(lines[1], "var TARGETS = [104];");
+        assert_eq!(
+            lines[2],
+            r#"var ADD = [{"panel":104,"type":"org.kde.plasma.systemmonitor","instance":1,"key":"org.kde.plasma.systemmonitor#1","from":179}];"#
+        );
+        assert_eq!(lines[3], "var WATCH_NESTED = true;");
+        let none = build(Mode::Sync, &ScriptInput::default());
+        let prelude = &none[..none.len() - SYNC_JS.len()];
+        assert!(!prelude.contains("var ADD"), "no ADD line without requests");
+    }
+
+    #[test]
+    fn added_results_parse_and_default_to_none() {
+        let json = r#"{"mode":"sync","plasma":"6.8.4","master":null,"results":[],"added":[
+            {"panel":104,"key":"org.kde.plasma.systemmonitor#0","widget":246,"index":3,"positioned":"anchor","repairedKeys":["Appearance|chartFace"],"verifiedInSync":true},
+            {"panel":79,"key":"org.kde.plasma.systemmonitor#0","widget":null,"error":"panel has no task manager"}]}"#;
+        let r = Report::parse(json).expect("parses");
+        assert_eq!(r.added.len(), 2);
+        assert_eq!(r.added[0].widget, Some(246));
+        assert_eq!(r.added[0].index, Some(3));
+        assert_eq!(r.added[0].positioned.as_deref(), Some("anchor"));
+        assert_eq!(r.added[0].verified_in_sync, Some(true));
+        assert_eq!(r.added[1].widget, None);
+        assert_eq!(
+            r.added[1].error.as_deref(),
+            Some("panel has no task manager")
+        );
+        assert!(Report::parse(MINIMAL).expect("parses").added.is_empty());
     }
 
     #[test]
@@ -1176,6 +1277,7 @@ mod tests {
             desired: Some(bogus.clone()),
             expect: Some(BTreeMap::from([(widget_id, "{}".to_string())])),
             targets: Some(vec![target]),
+            add: None,
         };
         let report = plasma.sync_with(&input).expect("sync with stale expect");
         let result = report

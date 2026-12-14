@@ -285,6 +285,7 @@ fn script_input(syncing: &[&TypePlan]) -> ScriptInput {
         desired: Some(desired),
         expect: Some(expect),
         targets: Some(panels.into_iter().collect()),
+        add: None,
     }
 }
 
@@ -1326,6 +1327,7 @@ mod tests {
             results,
             skipped: vec![],
             errors: vec![],
+            added: vec![],
         }
     }
 
