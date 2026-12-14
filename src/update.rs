@@ -6,6 +6,8 @@
 // Wired up in a later task.
 #![allow(dead_code)]
 
+use std::path::{Path, PathBuf};
+
 /// A plain `major.minor.patch` version. The derived `Ord` compares field by field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
@@ -100,6 +102,39 @@ pub fn newer_than(release: &Release, current: Version) -> bool {
     release.version > current
 }
 
+/// How this binary was most likely installed (decides how an update can be applied).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallMethod {
+    /// Under `/usr/`: owned by the package manager.
+    Pacman,
+    /// Under `$HOME/.local/bin/`: installed by the user's own script.
+    UserLocal,
+    /// Anything else, for example a `target/release` build.
+    Unknown,
+}
+
+/// Classifies an executable path. Pure, so it can be tested without touching the system.
+pub fn install_method_for(exe: &Path, home: Option<&Path>) -> InstallMethod {
+    if exe.starts_with("/usr/") {
+        return InstallMethod::Pacman;
+    }
+    if let Some(home) = home
+        && exe.starts_with(home.join(".local/bin"))
+    {
+        return InstallMethod::UserLocal;
+    }
+    InstallMethod::Unknown
+}
+
+/// Classifies the running executable.
+pub fn install_method() -> InstallMethod {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match std::env::current_exe() {
+        Ok(exe) => install_method_for(&exe, home.as_deref()),
+        Err(_) => InstallMethod::Unknown,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +214,25 @@ mod tests {
         assert!(parse_release(&with("draft", "true")).is_err());
         assert!(parse_release(&with("tag_name", "\"v0.3.0-rc1\"")).is_err());
         assert!(parse_release("not json").is_err());
+    }
+
+    #[test]
+    fn classifies_install_paths() {
+        let home = Some(Path::new("/home/j"));
+        let m = |p: &str, h| install_method_for(Path::new(p), h);
+        assert_eq!(m("/usr/bin/kdetaskbarsync", home), InstallMethod::Pacman);
+        assert_eq!(
+            m("/home/j/.local/bin/kdetaskbarsync", home),
+            InstallMethod::UserLocal
+        );
+        assert_eq!(
+            m("/home/j/Dev/x/target/release/kdetaskbarsync", home),
+            InstallMethod::Unknown
+        );
+        assert_eq!(
+            m("/home/j/.local/bin/kdetaskbarsync", None),
+            InstallMethod::Unknown
+        );
+        assert_eq!(m("/home/other/.local/bin/k", home), InstallMethod::Unknown);
     }
 }
