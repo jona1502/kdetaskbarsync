@@ -105,7 +105,7 @@ Was nicht gemacht wird:
 src/
   main.rs       Start, Threads verbinden
   plasma.rs     D-Bus → evaluateScript, JSON parsen
-  sync.js       Status-/Klon-Skript (per include_str! eingebettet); liefert pro Widget `config`, `canon`, `fp` und schreibt einen übergebenen `DESIRED`-Zustand (optional mit `EXPECT`/`TARGETS`)
+  sync.js       Status-/Klon-Skript (per include_str! eingebettet); liefert pro Widget `config`, `canon`, `fp` und schreibt einen übergebenen `DESIRED`-Zustand (optional mit `EXPECT`/`TARGETS`, und `ADD` zum Anlegen fehlender Widgets)
   config.rs     typisiertes Widget-Config-Modell, kanonische Vergleichsform (`Canon`) und Fingerprint
   watcher.rs    inotify + Debounce
   app.rs        Worker-Thread: Status, Planner, Snapshot, Sync, Poll-Tick, Retry, Auto-Sync
@@ -179,6 +179,7 @@ Entscheidungen:
 - Zuordnung mehrerer Widgets desselben Typs über ihre Reihenfolge im Panel (`w.index`): logischer Schlüssel `type#n`, nicht die Widget-ID.
 - Position relativ zum Nachbarn im Master-Panel (z. B. direkt hinter der Taskleiste), gesetzt über `w.index`; `AppletOrder` wird nie direkt geschrieben.
 - Config in verschachtelten Gruppen (`Appearance`, `Sensors`, `SensorColors`, `SensorLabels`, `<faceId>/General`, `FaceGrid/*`) wird als flache Schlüssel `Gruppe/Untergruppe|key` modelliert (Pfad mit `/` verbunden, dann `|`, dann der Key-Name, der selbst `/` enthalten darf, z. B. `SensorColors|cpu/all/usage`; Root-Keys als `|key`). Werte in verschachtelten Gruppen werden immer als String gelesen, verglichen und geschrieben (`highPrioritySensorIds` ist ein JSON-String). Nicht gesynct: `ConfigDialog`, `popupWidth`, `popupHeight`, `CurrentPreset`.
+- Angelegt wird nur auf Panels mit Taskleiste auf einem Bildschirm (nie auf dem Primär-Panel, nie auf einer Top-Bar ohne Taskleiste), nur Typen aus `ADD_TYPES`, und je Panel und Typ nur mit lückenlosen Ordinalen in aufsteigender Reihenfolge. Die Position wird am Modell-Panel abgelesen (Widget direkt davor, dort per Typ und Instanz gesucht, sonst hinter der Taskleiste, sonst am Ende mit Fehlermeldung). Ein Add wird je Panel und Schlüssel höchstens einmal pro App-Lauf versucht, bis sich die Soll-Config ändert oder „Jetzt syncen“ gedrückt wird.
 - Entfernt werden nur Widgets, die der Sync selbst angelegt hat, und nur, wenn das Gegenstück auf dem Master gelöscht wurde. Eigene Widgets des Users werden nie entfernt.
 
 Tasks:
@@ -186,7 +187,7 @@ Tasks:
 - [x] Verschachtelte Config-Gruppen in `sync.js`, `config.rs` und Mock (gelesen und geschrieben nur mit `var WATCH_NESTED = true;`; die App setzt das Flag seit dem logischen Schlüssel in jedem Script)
 - [x] Instanz-Ordinal pro Widget im Skript (`instance` in jedem Widget-Ergebnis, nach `w.index` geordnet)
 - [x] Planner und Snapshot mit logischem Schlüssel `type#n` (Snapshot v2 mit Migration)
-- [ ] Fehlende Widgets anlegen und positionieren (`Action::Add`), angelegte Widgets im Snapshot vermerken
+- [x] Fehlende Widgets anlegen und positionieren (`Plan.adds`, `ADD` in `sync.js`), angelegte Widgets im Snapshot vermerken (`created` je Schlüssel)
 - [ ] Vom Sync angelegte Widgets entfernen, wenn sie auf dem Master gelöscht wurden
 - [ ] UI: zusammengefasste Spalte „Monitor“
 - [ ] Doku
@@ -210,6 +211,7 @@ Tasks:
 ## Offene Punkte / Risiken
 
 - **Instanz-Ordinal verschiebt sich:** Wer auf einem Panel ein Widget desselben Typs umsortiert, einfügt oder entfernt, verschiebt die Ordinale (`type#n`). Das sieht aus, als hätte sich jede Instanz geändert, und der Sync gleicht die verschobenen Instanzen an die alten Ordinale an.
+- **Gelöschte Widgets kehren zurück:** Löscht der User ein vom Sync angelegtes Widget auf einem Zweit-Panel, legt es der Sync nach dem nächsten App-Start wieder an (innerhalb eines Laufs nicht). Das Primär-Panel bekommt nie ein Widget angelegt, damit ein dort gelöschtes Widget nicht aus den Kopien wiederkommt.
 - **Speicherverzögerung:** Gemessen: plasmashell ersetzt die appletsrc atomar ca. 20–30 ms nach `writeConfig`. inotify auf dem Verzeichnis (atomarer Austausch = neuer Inode) genügt, kein Polling nötig.
 - **Reorder-Quirk:** Ein einfaches Schreiben einer umsortierten Launcher-Liste wirkt nicht live. `sync.js` wendet eine reine Umsortierung deshalb per Live-Methode an (Liste leeren, neu schreiben, `showOnlyMinimized` umschalten und zurücksetzen, ein Aufruf, ca. 50–130 ms). Der alte Zwei-Schritt mit 10 s Pause ist entfernt. Siehe [docs/phase0-findings.md](docs/phase0-findings.md).
 - **Fehlende Trays:** Die Trays auf Screen 1 und 2 sind während Phase 0 verschwunden (Ursache unbekannt). Der Tray-Schreibpfad ist ungetestet.
