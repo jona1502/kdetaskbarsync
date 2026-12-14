@@ -1,10 +1,15 @@
-//! Snapshot of the last agreed ("canonical") widget configuration per widget
-//! type, used to detect which panel the user changed.
+//! Snapshot of the last agreed ("canonical") widget configuration per logical
+//! widget key `type#n` (plugin id plus instance ordinal), used to detect which
+//! panel the user changed.
 //!
 //! Stored as JSON at `$XDG_STATE_HOME/kdetaskbarsync/snapshot.json`
 //! (fallback `$HOME/.local/state/kdetaskbarsync/snapshot.json`). The canonical
 //! payload is kept as an opaque `serde_json::Value` so this module does not
 //! depend on the typed config model.
+//!
+//! Version 1 was keyed by the bare widget type; loading it renames every key
+//! `type` to `type#0` in memory (see [`LoadStatus::Migrated`]). The file itself
+//! is only rewritten by the next real change, never by the load.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -16,13 +21,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// Why `Snapshot::load` returned what it did (for logging).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadStatus {
     /// File read and parsed successfully.
     Loaded,
+    /// A version 1 file (keyed by bare type) was read and converted in memory; the file is untouched.
+    Migrated,
     /// No file (or no state directory); started empty.
     Missing,
     /// File unreadable or not valid snapshot JSON; started empty.
@@ -31,9 +38,9 @@ pub enum LoadStatus {
     VersionMismatch,
 }
 
-/// Canonical config of one widget type plus the widgets that follow it.
+/// Canonical config of one logical widget key plus the widgets that follow it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TypeEntry {
+pub struct KeyEntry {
     pub canonical: Value,
     pub members: Vec<u32>,
     /// Unix seconds of the last change to `canonical` or `members`.
@@ -44,7 +51,29 @@ pub struct TypeEntry {
 pub struct Snapshot {
     version: u32,
     pending: bool,
-    types: BTreeMap<String, TypeEntry>,
+    keys: BTreeMap<String, KeyEntry>,
+}
+
+/// The version 1 file: keyed by the bare widget type.
+#[derive(Deserialize)]
+struct SnapshotV1 {
+    pending: bool,
+    types: BTreeMap<String, KeyEntry>,
+}
+
+impl From<SnapshotV1> for Snapshot {
+    /// A type becomes its first instance: `type` to `type#0`.
+    fn from(v1: SnapshotV1) -> Self {
+        Snapshot {
+            version: VERSION,
+            pending: v1.pending,
+            keys: v1
+                .types
+                .into_iter()
+                .map(|(t, e)| (format!("{t}#0"), e))
+                .collect(),
+        }
+    }
 }
 
 impl Default for Snapshot {
@@ -52,7 +81,7 @@ impl Default for Snapshot {
         Snapshot {
             version: VERSION,
             pending: false,
-            types: BTreeMap::new(),
+            keys: BTreeMap::new(),
         }
     }
 }
@@ -91,7 +120,8 @@ impl Snapshot {
     }
 
     /// Load from `path`; missing, corrupt or version-mismatched files yield an
-    /// empty snapshot together with the reason.
+    /// empty snapshot together with the reason. A version 1 file is migrated in
+    /// memory only: `path` is never written here.
     pub fn load_from(path: &Path) -> (Snapshot, LoadStatus) {
         let bytes = match fs::read(path) {
             Ok(b) => b,
@@ -106,6 +136,12 @@ impl Snapshot {
             version: u32,
         }
         match serde_json::from_slice::<Probe>(&bytes) {
+            Ok(Probe { version: 1 }) => {
+                return match serde_json::from_slice::<SnapshotV1>(&bytes) {
+                    Ok(v1) => (v1.into(), LoadStatus::Migrated),
+                    Err(_) => (Snapshot::default(), LoadStatus::Corrupt),
+                };
+            }
             Ok(p) if p.version != VERSION => {
                 return (Snapshot::default(), LoadStatus::VersionMismatch);
             }
@@ -148,26 +184,26 @@ impl Snapshot {
         self.pending = pending;
     }
 
-    pub fn type_entry(&self, widget_type: &str) -> Option<&TypeEntry> {
-        self.types.get(widget_type)
+    pub fn entry(&self, key: &str) -> Option<&KeyEntry> {
+        self.keys.get(key)
     }
 
-    pub fn types(&self) -> impl Iterator<Item = (&str, &TypeEntry)> {
-        self.types.iter().map(|(k, v)| (k.as_str(), v))
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &KeyEntry)> {
+        self.keys.iter().map(|(k, v)| (k.as_str(), v))
     }
 
-    /// Set canonical config and members for a type. The `updated` timestamp
-    /// only moves when something actually changed.
-    pub fn set_type(&mut self, widget_type: &str, canonical: Value, members: Vec<u32>) {
-        if let Some(e) = self.types.get(widget_type)
+    /// Set canonical config and members for a logical key `type#n`. The `updated`
+    /// timestamp only moves when something actually changed.
+    pub fn set_entry(&mut self, key: &str, canonical: Value, members: Vec<u32>) {
+        if let Some(e) = self.keys.get(key)
             && e.canonical == canonical
             && e.members == members
         {
             return;
         }
-        self.types.insert(
-            widget_type.to_string(),
-            TypeEntry {
+        self.keys.insert(
+            key.to_string(),
+            KeyEntry {
                 canonical,
                 members,
                 updated: now_secs(),
@@ -176,13 +212,13 @@ impl Snapshot {
     }
 
     #[cfg(test)]
-    pub fn remove_type(&mut self, widget_type: &str) -> Option<TypeEntry> {
-        self.types.remove(widget_type)
+    pub fn remove_entry(&mut self, key: &str) -> Option<KeyEntry> {
+        self.keys.remove(key)
     }
 
     #[cfg(test)]
-    pub fn is_member(&self, widget_type: &str, widget_id: u32) -> bool {
-        self.type_entry(widget_type)
+    pub fn is_member(&self, key: &str, widget_id: u32) -> bool {
+        self.entry(key)
             .is_some_and(|e| e.members.contains(&widget_id))
     }
 }
@@ -205,7 +241,7 @@ mod tests {
 
     fn sample() -> Snapshot {
         let mut s = Snapshot::default();
-        s.set_type(
+        s.set_entry(
             "org.kde.plasma.icontasks",
             json!({"keys": ["a"], "vals": {"a": {"list": true, "set": false, "v": ["x"]}}}),
             vec![3, 7],
@@ -252,10 +288,54 @@ mod tests {
         let dir = temp_dir("version");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("snapshot.json");
-        fs::write(&path, r#"{"version":2,"pending":true,"types":{}}"#).unwrap();
+        fs::write(&path, r#"{"version":3,"pending":true,"keys":{}}"#).unwrap();
         let (s, status) = Snapshot::load_from(&path);
         assert_eq!(status, LoadStatus::VersionMismatch);
         assert_eq!(s, Snapshot::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A real version 1 file: keyed by the bare widget type.
+    const V1_FIXTURE: &str = include_str!("../tests/fixtures/snapshot_v1.json");
+
+    #[test]
+    fn v1_file_is_migrated_in_memory_without_touching_the_file() {
+        let dir = temp_dir("migrate");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snapshot.json");
+        fs::write(&path, V1_FIXTURE).unwrap();
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        let (s, status) = Snapshot::load_from(&path);
+        assert_eq!(status, LoadStatus::Migrated);
+        assert!(s.pending());
+        let keys: Vec<&str> = s.entries().map(|(k, _)| k).collect();
+        assert_eq!(
+            keys,
+            ["org.kde.plasma.icontasks#0", "org.kde.plasma.systemtray#0"]
+        );
+        let tasks = s.entry("org.kde.plasma.icontasks#0").unwrap();
+        assert_eq!(tasks.members, [82, 105, 181]);
+        assert_eq!(tasks.updated, 1_765_000_000);
+        assert_eq!(tasks.canonical["keys"][0], "launchers");
+        assert!(s.entry("org.kde.plasma.icontasks").is_none());
+        // loading wrote nothing
+        assert_eq!(fs::read_to_string(&path).unwrap(), V1_FIXTURE);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+        // the next real save writes version 2
+        s.save_to(&path).unwrap();
+        let (again, status) = Snapshot::load_from(&path);
+        assert_eq!(status, LoadStatus::Loaded);
+        assert_eq!(again, s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_v1_file_is_corrupt() {
+        let dir = temp_dir("v1corrupt");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snapshot.json");
+        fs::write(&path, r#"{"version":1,"types":[]}"#).unwrap();
+        assert_eq!(Snapshot::load_from(&path).1, LoadStatus::Corrupt);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -287,9 +367,9 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         s.save_to(&path).unwrap();
         // Re-setting identical data keeps `updated`, so still no rewrite.
-        s.set_type(
+        s.set_entry(
             "org.kde.plasma.icontasks",
-            s.types["org.kde.plasma.icontasks"].canonical.clone(),
+            s.keys["org.kde.plasma.icontasks"].canonical.clone(),
             vec![3, 7],
         );
         s.save_to(&path).unwrap();
@@ -325,12 +405,12 @@ mod tests {
         assert!(s.is_member(t, 3));
         assert!(!s.is_member(t, 4));
         assert!(!s.is_member("other", 3));
-        s.set_type(t, json!(1), vec![4]);
+        s.set_entry(t, json!(1), vec![4]);
         assert!(!s.is_member(t, 3));
         assert!(s.is_member(t, 4));
-        assert_eq!(s.types().count(), 1);
-        assert!(s.remove_type(t).is_some());
-        assert!(s.type_entry(t).is_none());
-        assert!(s.remove_type(t).is_none());
+        assert_eq!(s.entries().count(), 1);
+        assert!(s.remove_entry(t).is_some());
+        assert!(s.entry(t).is_none());
+        assert!(s.remove_entry(t).is_none());
     }
 }

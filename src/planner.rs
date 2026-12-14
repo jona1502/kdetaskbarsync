@@ -1,12 +1,13 @@
-//! Pure sync planner: decides, per widget type, what every participant should look like and
-//! which widgets must be written. No I/O; the caller reads the status, runs the plan through
+//! Pure sync planner: decides, per logical widget key `type#n` (widget plugin id plus instance
+//! ordinal on its panel), what every participant should look like and which widgets must be written.
+//! Instances of one type are matched by ordinal across panels and never compared with each other. No I/O; the caller reads the status, runs the plan through
 //! `sync.js` and commits the snapshot afterwards. See `docs/multi-source.md`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use crate::config::{Canon, Config, Entry, Value};
-use crate::plasma::{Primary, Report, Status, WidgetResult};
+use crate::plasma::{Primary, Report, Status, WidgetResult, split_logical_key};
 use crate::snapshot::Snapshot;
 
 /// How long after our own write a widget is not trusted as a source (echo of the write).
@@ -43,7 +44,7 @@ pub enum Source {
     Canonical,
 }
 
-/// The writes to perform for one widget type.
+/// The writes to perform for one logical widget key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncAction {
     /// What every participant of the type must look like (raw strings of the chosen source).
@@ -107,7 +108,8 @@ pub enum Reason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypePlan {
-    pub widget_type: String,
+    /// Logical widget key `type#n`.
+    pub key: String,
     pub action: Action,
     pub new_snapshot: Option<NewSnapshot>,
     /// German hint for the user about overridden changes.
@@ -117,13 +119,14 @@ pub struct TypePlan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
+    /// One plan per logical key found in the report.
     pub types: Vec<TypePlan>,
     /// The snapshot was pending and is being recovered from; the caller clears the flag once
     /// the plan is applied and verified.
     pub pending_recovery: bool,
 }
 
-/// One widget of the type that takes part in the sync.
+/// One widget of the logical key that takes part in the sync.
 struct Part<'a> {
     panel: u32,
     screen: i32,
@@ -169,20 +172,17 @@ pub fn decide(input: &Input<'_>) -> Plan {
         .as_ref()
         .map(|Primary { panel, .. }| *panel);
     let ctx = Ctx { input, primary };
-    let mut by_type: BTreeMap<&str, Vec<Part<'_>>> = BTreeMap::new();
+    let mut by_key: BTreeMap<String, Vec<Part<'_>>> = BTreeMap::new();
     for w in &input.report.results {
         if let Some(part) = Part::from_result(w) {
-            by_type
-                .entry(w.widget_type.as_str())
-                .or_default()
-                .push(part);
+            by_key.entry(w.logical_key()).or_default().push(part);
         }
     }
-    let types = by_type
+    let types = by_key
         .into_iter()
-        .map(|(t, mut parts)| {
+        .map(|(key, mut parts)| {
             parts.sort_by_key(Part::order_key);
-            plan_type(&ctx, t, &parts)
+            plan_type(&ctx, &key, &parts)
         })
         .collect();
     let pending_recovery = input.mode == SourceMode::Any && input.snapshot.pending();
@@ -237,6 +237,7 @@ fn needs_write(want: &Canon, p: &Part<'_>) -> bool {
 /// German name of a widget type for hints and errors.
 pub fn display_name(widget_type: &str) -> &str {
     match widget_type {
+        "org.kde.plasma.systemmonitor" => "Systemmonitor",
         "org.kde.plasma.icontasks" | "org.kde.plasma.taskmanager" => "Taskleiste",
         "org.kde.plasma.systemtray" => "Systemtray",
         "org.kde.plasma.kickoff" | "org.kde.plasma.kicker" | "org.kde.plasma.kickerdash" => {
@@ -246,12 +247,27 @@ pub fn display_name(widget_type: &str) -> &str {
     }
 }
 
+/// German name of a logical key for hints and errors: the type's name, numbered from 1 for the
+/// instances of a type that can occur several times ("Systemmonitor 2"; the others only from the
+/// second instance on).
+pub fn key_name(key: &str) -> String {
+    let (ty, n) = split_logical_key(key);
+    let name = display_name(ty);
+    if n > 0 || ty == SYSTEMMONITOR {
+        format!("{name} {}", n + 1)
+    } else {
+        name.to_string()
+    }
+}
+
+const SYSTEMMONITOR: &str = "org.kde.plasma.systemmonitor";
+
 /// Completes a plan once the desired config is known: selects the targets, the CAS guard
 /// and the snapshot update.
 #[allow(clippy::too_many_arguments)]
 fn finish(
     ctx: &Ctx<'_>,
-    widget_type: &str,
+    key: &str,
     parts: &[Part<'_>],
     desired: Config,
     source: Source,
@@ -264,7 +280,7 @@ fn finish(
     let mut members: Vec<u32> = parts.iter().map(|p| p.widget).collect();
     members.sort_unstable();
 
-    let stored = ctx.input.snapshot.type_entry(widget_type);
+    let stored = ctx.input.snapshot.entry(key);
     let unchanged = stored.is_some_and(|e| {
         let mut m = e.members.clone();
         m.sort_unstable();
@@ -283,7 +299,7 @@ fn finish(
             _ => Reason::InSync,
         };
         return TypePlan {
-            widget_type: widget_type.to_string(),
+            key: key.to_string(),
             action: Action::Nothing,
             new_snapshot,
             notice,
@@ -309,7 +325,7 @@ fn finish(
         Action::Sync(sync)
     };
     TypePlan {
-        widget_type: widget_type.to_string(),
+        key: key.to_string(),
         action,
         new_snapshot,
         notice,
@@ -347,7 +363,7 @@ fn plan_type(ctx: &Ctx<'_>, t: &str, parts: &[Part<'_>]) -> TypePlan {
         return match parts.iter().find(|p| Some(p.panel) == ctx.primary) {
             Some(part) => from_panel(ctx, t, parts, part, Reason::Primary),
             None => TypePlan {
-                widget_type: t.to_string(),
+                key: t.to_string(),
                 action: Action::Nothing,
                 new_snapshot: None,
                 notice: None,
@@ -360,7 +376,7 @@ fn plan_type(ctx: &Ctx<'_>, t: &str, parts: &[Part<'_>]) -> TypePlan {
 
 /// Mode `Any`: detect which panel changed relative to the snapshot.
 fn plan_any(ctx: &Ctx<'_>, t: &str, parts: &[Part<'_>]) -> TypePlan {
-    let entry = ctx.input.snapshot.type_entry(t);
+    let entry = ctx.input.snapshot.entry(t);
     let base = entry.and_then(|e| serde_json::from_value::<Config>(e.canonical.clone()).ok());
     let (Some(entry), Some(base)) = (entry, base) else {
         return bootstrap(ctx, t, parts);
@@ -543,8 +559,8 @@ fn merge_set(base_values: &[String], movers: &[&Part<'_>], key: &str) -> Entry {
 
 /// "Konflikt bei Taskleiste: Panel 104 überschrieben (Hauptmonitor gewinnt)", one sentence
 /// per kind of winner.
-fn conflict_notice(widget_type: &str, conflicts: &[Conflict]) -> Option<String> {
-    let name = display_name(widget_type);
+fn conflict_notice(key: &str, conflicts: &[Conflict]) -> Option<String> {
+    let name = key_name(key);
     let sentence = |by_primary: bool, rule: &str| {
         let panels: BTreeSet<u32> = conflicts
             .iter()
@@ -580,7 +596,7 @@ fn bootstrap(ctx: &Ctx<'_>, t: &str, parts: &[Part<'_>]) -> TypePlan {
 /// `parts` is never empty (a type only exists because it has a participant), but avoid a panic.
 fn empty_plan(t: &str) -> TypePlan {
     TypePlan {
-        widget_type: t.to_string(),
+        key: t.to_string(),
         action: Action::Nothing,
         new_snapshot: None,
         notice: None,
@@ -592,8 +608,9 @@ fn empty_plan(t: &str) -> TypePlan {
 mod tests {
     use super::*;
 
-    const TASKS: &str = "org.kde.plasma.icontasks";
-    const TRAY: &str = "org.kde.plasma.systemtray";
+    // logical keys `type#n` (the single instance of these types is #0)
+    const TASKS: &str = "org.kde.plasma.icontasks#0";
+    const TRAY: &str = "org.kde.plasma.systemtray#0";
 
     fn ord(items: &[&str]) -> Entry {
         Entry {
@@ -658,19 +675,21 @@ mod tests {
     ];
     const BASE_T: [&str; 2] = ["org.kde.plasma.a", "org.kde.plasma.b"];
 
+    /// `key` is a logical key `type#n`.
     fn result(
         panel: u32,
         screen: i32,
-        ty: &str,
+        key: &str,
         widget: Option<u32>,
         c: Option<&Config>,
     ) -> WidgetResult {
+        let (ty, instance) = split_logical_key(key);
         WidgetResult {
             panel,
             screen,
             widget_type: ty.to_string(),
             widget,
-            instance: None,
+            instance: Some(instance),
             status: if c.is_some() {
                 Status::InSync
             } else {
@@ -762,8 +781,8 @@ mod tests {
         fn agreed(mut self, t: &[&str], y: &[&str], member_panels: &[u32]) -> Env {
             let ids = |f: fn(u32) -> u32| member_panels.iter().map(|p| f(*p)).collect::<Vec<_>>();
             let canon = |c: Config| serde_json::to_value(c).expect("serialises");
-            self.snap.set_type(TASKS, canon(tasks(t)), ids(tw));
-            self.snap.set_type(TRAY, canon(tray(y)), ids(yw));
+            self.snap.set_entry(TASKS, canon(tasks(t)), ids(tw));
+            self.snap.set_entry(TRAY, canon(tray(y)), ids(yw));
             self
         }
 
@@ -783,7 +802,7 @@ mod tests {
     fn of<'a>(plan: &'a Plan, ty: &str) -> &'a TypePlan {
         plan.types
             .iter()
-            .find(|t| t.widget_type == ty)
+            .find(|t| t.key == ty)
             .expect("type planned")
     }
 
@@ -889,7 +908,7 @@ mod tests {
     fn corrupt_snapshot_value_means_bootstrap() {
         let mut env = Env::new(three(&BASE_L, &BASE_L, &BASE_L));
         env.snap
-            .set_type(TASKS, serde_json::json!("junk"), vec![tw(179)]);
+            .set_entry(TASKS, serde_json::json!("junk"), vec![tw(179)]);
         let plan = env.run();
         assert_eq!(of(&plan, TASKS).reason, Reason::Adopted);
     }
@@ -1302,7 +1321,7 @@ mod tests {
             w.fp = w.canon.as_ref().map(Canon::fp);
         }
         let mut env = Env::new(r);
-        env.snap.set_type(
+        env.snap.set_entry(
             TASKS,
             serde_json::to_value(tasks(&BASE_L).clone()).expect("serialises"),
             vec![],
@@ -1360,7 +1379,7 @@ mod tests {
         assert_eq!(of(&plan, TRAY).action, Action::Nothing);
     }
 
-    const KICK: &str = "org.kde.plasma.kickoff";
+    const KICK: &str = "org.kde.plasma.kickoff#0";
 
     fn kickoff(icon: &str, flag: bool) -> Config {
         let mut entries = vec![
@@ -1394,7 +1413,7 @@ mod tests {
             ],
         );
         let mut env = Env::new(r).agreed(&BASE_L, &BASE_T, &[179, 104, 79]);
-        env.snap.set_type(
+        env.snap.set_entry(
             KICK,
             serde_json::to_value(kickoff("start", true)).expect("serialises"),
             vec![3179, 3104, 3079],
@@ -1406,7 +1425,7 @@ mod tests {
         let sync = sync_of(tp);
         assert_eq!(sync.targets, vec![3179, 3079]);
         assert_eq!(sync.desired.canon(), kickoff("steam", false).canon());
-        assert_eq!(display_name(KICK), "Starter");
+        assert_eq!(key_name(KICK), "Starter");
         // the other types did not change
         assert_eq!(of(&plan, TASKS).action, Action::Nothing);
     }
@@ -1422,7 +1441,7 @@ mod tests {
             ],
         );
         let mut env = Env::new(r).agreed(&BASE_L, &BASE_T, &[179, 104, 79]);
-        env.snap.set_type(
+        env.snap.set_entry(
             KICK,
             serde_json::to_value(kickoff("start", true)).expect("serialises"),
             vec![3179, 3104, 3079],
@@ -1430,5 +1449,224 @@ mod tests {
         let tp = of(&env.run(), KICK).clone();
         assert_eq!(tp.action, Action::Nothing);
         assert_eq!(tp.reason, Reason::InSync);
+    }
+
+    // ---- several instances of one type (systemmonitor) ----
+
+    const SM: &str = "org.kde.plasma.systemmonitor";
+
+    fn sm_key(n: u32) -> String {
+        format!("{SM}#{n}")
+    }
+
+    fn sm_cfg(title: &str) -> Config {
+        cfg(vec![("Appearance|title", sc(title))])
+    }
+
+    /// Widget id of instance `n` of the systemmonitor on `panel`.
+    fn smw(panel: u32, n: u32) -> u32 {
+        4000 + panel * 10 + n
+    }
+
+    /// The three systemmonitor widgets (CPU, GPU, RAM) of every panel; `titles` is (panel,
+    /// screen, titles of instance 0, 1, 2); `None` leaves the instance out.
+    fn sm_report(panels: &[(u32, i32, [Option<&str>; 3])]) -> Report {
+        let mut results = Vec::new();
+        for (panel, screen, titles) in panels {
+            for (n, title) in (0u32..).zip(titles) {
+                if let Some(title) = title {
+                    results.push(result(
+                        *panel,
+                        *screen,
+                        &sm_key(n),
+                        Some(smw(*panel, n)),
+                        Some(&sm_cfg(title)),
+                    ));
+                }
+            }
+        }
+        let mut r = report(&[]);
+        r.results = results;
+        r
+    }
+
+    const CPU_GPU_RAM: [Option<&str>; 3] = [Some("CPU"), Some("GPU"), Some("RAM")];
+
+    fn sm_snapshot(env: &mut Env, titles: [&str; 3], panels: &[u32]) {
+        for (n, title) in (0u32..).zip(titles) {
+            let members = panels.iter().map(|p| smw(*p, n)).collect();
+            env.snap.set_entry(
+                &sm_key(n),
+                serde_json::to_value(sm_cfg(title)).expect("serialises"),
+                members,
+            );
+        }
+    }
+
+    #[test]
+    fn instances_of_a_type_are_planned_per_ordinal_and_never_forced_equal() {
+        let r = sm_report(&[
+            (179, 0, CPU_GPU_RAM),
+            (104, 1, CPU_GPU_RAM),
+            (79, 2, CPU_GPU_RAM),
+        ]);
+        let mut env = Env::new(r);
+        sm_snapshot(&mut env, ["CPU", "GPU", "RAM"], &ALL);
+        let plan = env.run();
+        assert_eq!(plan.types.len(), 3);
+        for n in 0..3 {
+            let tp = of(&plan, &sm_key(n));
+            assert_eq!(tp.action, Action::Nothing);
+            assert_eq!(tp.reason, Reason::InSync);
+            assert!(tp.new_snapshot.is_none(), "instance {n}: nothing to store");
+        }
+    }
+
+    #[test]
+    fn first_start_adopts_each_instance_on_its_own() {
+        // no snapshot: the three master instances differ, the others match them by ordinal
+        let r = sm_report(&[
+            (179, 0, CPU_GPU_RAM),
+            (104, 1, CPU_GPU_RAM),
+            (79, 2, CPU_GPU_RAM),
+        ]);
+        let plan = Env::new(r).run();
+        for (n, title) in (0u32..).zip(["CPU", "GPU", "RAM"]) {
+            let tp = of(&plan, &sm_key(n));
+            assert_eq!(tp.action, Action::Nothing);
+            assert_eq!(tp.reason, Reason::Adopted);
+            let snap = tp.new_snapshot.as_ref().expect("adopted");
+            assert_eq!(snap.canonical.canon(), sm_cfg(title).canon());
+            assert_eq!(snap.members, vec![smw(79, n), smw(104, n), smw(179, n)]);
+        }
+    }
+
+    #[test]
+    fn first_start_with_differing_panels_lets_the_primary_win_per_instance() {
+        let r = sm_report(&[
+            (179, 0, CPU_GPU_RAM),
+            (104, 1, [Some("a"), Some("GPU"), Some("c")]),
+        ]);
+        let plan = Env::new(r).run();
+        for (n, title, writes) in [(0, "CPU", true), (1, "GPU", false), (2, "RAM", true)] {
+            let tp = of(&plan, &sm_key(n));
+            assert_eq!(
+                tp.reason,
+                if writes {
+                    Reason::Bootstrap
+                } else {
+                    Reason::Adopted
+                }
+            );
+            if writes {
+                let sync = sync_of(tp);
+                assert_eq!(sync.source, Source::Panel(179));
+                assert_eq!(
+                    sync.targets,
+                    vec![smw(104, n)],
+                    "only the same ordinal is written"
+                );
+                assert_eq!(sync.desired.canon(), sm_cfg(title).canon());
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_on_instance_1_of_one_panel_reaches_only_instance_1_elsewhere() {
+        let r = sm_report(&[
+            (179, 0, CPU_GPU_RAM),
+            (104, 1, [Some("CPU"), Some("GPU 2"), Some("RAM")]),
+            (79, 2, CPU_GPU_RAM),
+        ]);
+        let mut env = Env::new(r);
+        sm_snapshot(&mut env, ["CPU", "GPU", "RAM"], &ALL);
+        let plan = env.run();
+        let tp = of(&plan, &sm_key(1));
+        assert_eq!(tp.reason, Reason::SingleSource);
+        let sync = sync_of(tp);
+        assert_eq!(sync.source, Source::Panel(104));
+        assert_eq!(sync.targets, vec![smw(179, 1), smw(79, 1)]);
+        assert_eq!(sync.target_panels, vec![179, 79]);
+        assert_eq!(sync.desired.canon(), sm_cfg("GPU 2").canon());
+        // the CAS guard covers the source and the targets of this instance only
+        let guarded: Vec<u32> = sync.expect.keys().copied().collect();
+        assert_eq!(guarded, vec![smw(79, 1), smw(104, 1), smw(179, 1)]);
+        for n in [0, 2] {
+            assert_eq!(of(&plan, &sm_key(n)).action, Action::Nothing);
+        }
+    }
+
+    #[test]
+    fn changes_on_different_instances_of_different_panels_both_survive() {
+        let r = sm_report(&[
+            (179, 0, [Some("CPU 2"), Some("GPU"), Some("RAM")]),
+            (104, 1, [Some("CPU"), Some("GPU"), Some("RAM 2")]),
+            (79, 2, CPU_GPU_RAM),
+        ]);
+        let mut env = Env::new(r);
+        sm_snapshot(&mut env, ["CPU", "GPU", "RAM"], &ALL);
+        let plan = env.run();
+        assert_eq!(sync_of(of(&plan, &sm_key(0))).source, Source::Panel(179));
+        assert_eq!(sync_of(of(&plan, &sm_key(2))).source, Source::Panel(104));
+        assert_eq!(of(&plan, &sm_key(1)).action, Action::Nothing);
+    }
+
+    #[test]
+    fn a_key_on_only_one_panel_is_adopted_and_writes_nothing() {
+        // the other panels lack the instances (adding widgets is a later task)
+        let r = sm_report(&[
+            (179, 0, CPU_GPU_RAM),
+            (104, 1, [None, None, None]),
+            (79, 2, [None, None, None]),
+        ]);
+        let plan = Env::new(r.clone()).run();
+        assert_eq!(plan.types.len(), 3);
+        for n in 0..3 {
+            let tp = of(&plan, &sm_key(n));
+            assert_eq!(tp.action, Action::Nothing);
+            assert_eq!(
+                tp.new_snapshot.as_ref().expect("adopted").members,
+                vec![smw(179, n)]
+            );
+        }
+        // and with the instances stored, a later run changes nothing
+        let mut env = Env::new(r);
+        sm_snapshot(&mut env, ["CPU", "GPU", "RAM"], &[179]);
+        let plan = env.run();
+        assert!(
+            plan.types
+                .iter()
+                .all(|t| t.action == Action::Nothing && t.new_snapshot.is_none())
+        );
+    }
+
+    #[test]
+    fn a_missing_instance_does_not_take_part() {
+        let mut r = sm_report(&[
+            (179, 0, CPU_GPU_RAM),
+            (104, 1, [Some("CPU"), Some("GPU"), None]),
+        ]);
+        r.results.push(result(104, 1, &sm_key(2), None, None));
+        let mut env = Env::new(r);
+        sm_snapshot(&mut env, ["CPU", "GPU", "RAM"], &[179, 104]);
+        let plan = env.run();
+        assert!(plan.types.iter().all(|t| t.action == Action::Nothing));
+        assert_eq!(
+            of(&plan, &sm_key(2))
+                .new_snapshot
+                .as_ref()
+                .expect("members")
+                .members,
+            vec![smw(179, 2)]
+        );
+    }
+
+    #[test]
+    fn key_names_number_the_instances() {
+        assert_eq!(key_name(&sm_key(0)), "Systemmonitor 1");
+        assert_eq!(key_name(&sm_key(2)), "Systemmonitor 3");
+        assert_eq!(key_name(TASKS), "Taskleiste");
+        assert_eq!(key_name("org.kde.plasma.icontasks#1"), "Taskleiste 2");
+        assert_eq!(key_name("org.kde.plasma.systemtray"), "Systemtray");
     }
 }

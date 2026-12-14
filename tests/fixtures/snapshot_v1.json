@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "pending": true,
+  "types": {
+    "org.kde.plasma.icontasks": {
+      "canonical": {
+        "keys": ["launchers"],
+        "vals": {
+          "launchers": {
+            "list": true,
+            "set": false,
+            "v": ["applications:firefox.desktop", "applications:org.kde.konsole.desktop"]
+          }
+        }
+      },
+      "members": [82, 105, 181],
+      "updated": 1765000000
+    },
+    "org.kde.plasma.systemtray": {
+      "canonical": {
+        "keys": ["extraItems"],
+        "vals": {
+          "extraItems": {
+            "list": true,
+            "set": true,
+            "v": ["org.kde.plasma.volume"]
+          }
+        }
+      },
+      "members": [80, 106],
+      "updated": 1765000100
+    }
+  }
+}

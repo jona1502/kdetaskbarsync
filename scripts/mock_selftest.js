@@ -388,12 +388,16 @@ assert.ok(!s.writes.some(x => x.id === 22));
 s = run(nestedScenario(), MODE("sync") + "\n" + NESTED + "\n" + DN + '\nvar EXPECT = {"22": "{}"};');
 assert.strictEqual(byWidget(s.result, 22).stale, true);
 assert.ok(!s.writes.some(x => x.id === 22));
-// legacy path (no DESIRED) writes nested keys the same way
-s = run(nestedScenario(), MODE("sync") + "\n" + NESTED);
-assert.ok(s.writes.some(x => x.id === 22), "legacy: the first widget of the type on the master panel (the CPU) is the baseline");
-assert.ok(s.writes.every(x => x.id === 22), "only the other panel is written");
-assert.strictEqual(byWidget(s.result, 22).verifiedInSync, true);
-assert.strictEqual(s.trees[22].groups.Sensors.keys.highPrioritySensorIds, '["cpu/all/usage","cpu/all/averageTemperature"]');
+// legacy path (no DESIRED) compares per type, which would equalise the instances: the nested types are skipped even with WATCH_NESTED
+for (const mode of ["status", "sync"]) {
+    s = run(nestedScenario(), MODE(mode) + "\n" + NESTED);
+    assert.ok(!s.result.results.some(x => x.type === SM), "legacy " + mode + ": no systemmonitor result");
+    assert.strictEqual(s.writes.length, 0, "legacy " + mode + ": nothing written (the other types are in sync)");
+}
+// ... and they do not make a panel the master either
+const smOnly = { version: "x", panels: [{ id: 10, screen: 0, widgets: [{ id: 11, type: SM, config: {} }] }, { id: 20, screen: 0, widgets: [{ id: 21, type: ICON, config: {} }] }] };
+r = run(smOnly, MODE("status") + "\n" + NESTED).result;
+assert.strictEqual(r.primary.panel, 20);
 
 // instance ordinals follow the layout position (w.index), not the widgets() order (by id); index -1 (just added) comes last, by id
 const layout = { version: "x", panels: [
@@ -408,10 +412,78 @@ for (const mode of ["status", "fp"]) {
     assert.deepStrictEqual(ordinals(r, 10, ICON), ["14:0"], "every type counts on its own");
     assert.deepStrictEqual(ordinals(r, 20, SM), ["21:0", "23:1"], "the mock derives a missing index from the scenario order");
 }
-r = run(layout, MODE("status") + "\n" + NESTED).result;   // legacy: master widget and compared widgets carry it too
-assert.strictEqual(r.results.find(x => x.status === "master" && x.type === SM).instance, 2, "legacy master: widget 11 is instance 2 by layout");
-assert.deepStrictEqual(ordinals(r, 20, SM), ["21:0", "23:1"]);
+r = run(layout, MODE("status") + "\n" + NESTED).result;   // legacy: the master icontasks carries it too, systemmonitor is skipped
+assert.strictEqual(r.results.find(x => x.status === "master" && x.type === ICON).instance, 0);
+assert.ok(!r.results.some(x => x.type === SM));
 s = run(layout, MODE("sync") + "\n" + NESTED + "\nvar DESIRED = {};");
 assert.ok(s.result.results.every(x => typeof x.instance === "number"), "no_baseline results carry it as well");
+
+// ---- logical keys "type#n": DESIRED is per instance ----
+// master (10): three systemmonitor widgets with different config (CPU, GPU, RAM); panel 20: three with other titles; panel 30: only one
+const sm3 = (ids, titles, tag = "s") => ids.map((id, i) => ({ id, type: SM, index: i, config: {}, rootKeys: { CurrentPreset: SM },
+    groups: { Appearance: { keys: { chartFace: "org.kde.ksysguard.textonly", title: titles[i] } }, Sensors: { keys: { totalSensors: '["' + tag + i + '"]' } } } }));
+const multi = () => ({ version: "x", panels: [
+    { id: 10, screen: 0, widgets: sm3([11, 12, 13], ["CPU", "GPU", "RAM"]) },
+    { id: 20, screen: 1, widgets: sm3([21, 22, 23], ["a", "b", "c"], "t") },
+    { id: 30, screen: 2, widgets: sm3([31], ["z"], "u") } ] });
+const m0 = run(multi(), MODE("status") + "\n" + NESTED + "\nvar DESIRED = {};").result;
+const logical = {};
+for (const x of m0.results) if (x.panel === 10) logical[x.type + "#" + x.instance] = x.config;
+assert.deepStrictEqual(Object.keys(logical).sort(), [SM + "#0", SM + "#1", SM + "#2"]);
+const DL = "var DESIRED = " + JSON.stringify(logical) + ";";
+r = run(multi(), MODE("status") + "\n" + NESTED + "\n" + DL).result;
+assert.deepStrictEqual([11, 12, 13].map(id => byWidget(r, id).status), ["in_sync", "in_sync", "in_sync"], "the master instances are not forced equal");
+assert.deepStrictEqual([21, 22, 23].map(id => byWidget(r, id).status), ["differs", "differs", "differs"]);
+assert.deepStrictEqual(byWidget(r, 22).diffKeys.sort(), ["Appearance|title", "Sensors|totalSensors"]);
+assert.strictEqual(byWidget(r, 31).status, "differs");
+assert.deepStrictEqual(r.results.filter(x => x.panel === 30 && x.status === "missing").map(x => x.instance), [1, 2], "instance-aware missing results");
+assert.ok(r.results.filter(x => x.status === "missing").every(x => x.type === SM && x.widget === null));
+// sync writes every instance from its own baseline; a second run is in sync and writes nothing
+s = run(multi(), MODE("sync") + "\n" + NESTED + "\n" + DL);
+assert.deepStrictEqual(s.result.errors, []);
+for (const [id, i] of [[21, 0], [22, 1], [23, 2], [31, 0]]) {
+    assert.strictEqual(s.trees[id].groups.Appearance.keys.title, ["CPU", "GPU", "RAM"][i], "widget " + id);
+    assert.strictEqual(s.trees[id].groups.Sensors.keys.totalSensors, '["s' + i + '"]');
+    assert.strictEqual(byWidget(s.result, id).verifiedInSync, true);
+}
+assert.ok(!s.writes.some(x => [11, 12, 13].includes(x.id)), "master widgets untouched");
+const done = multi();
+for (const pn of [1, 2]) for (const w of done.panels[pn].widgets) Object.assign(w, { rootKeys: s.trees[w.id].keys, groups: s.trees[w.id].groups });
+r = run(done, MODE("status") + "\n" + NESTED + "\n" + DL).result;
+assert.ok(r.results.filter(x => x.widget !== null).every(x => x.status === "in_sync"), "second run: in sync");
+assert.strictEqual(run(done, MODE("sync") + "\n" + NESTED + "\n" + DL).writes.length, 0);
+// ordinals follow the layout: swapping the layout position of two widgets swaps their baselines
+const swapped = multi();
+swapped.panels[1].widgets[0].index = 1; swapped.panels[1].widgets[1].index = 0;
+s = run(swapped, MODE("sync") + "\n" + NESTED + "\n" + DL);
+assert.strictEqual(s.trees[22].groups.Appearance.keys.title, "CPU", "widget 22 sits first now");
+assert.strictEqual(s.trees[21].groups.Appearance.keys.title, "GPU");
+// a bare type key is the fallback for instances without an entry of their own; an explicit key wins
+const fb = "var DESIRED = " + JSON.stringify({ [SM]: logical[SM + "#2"], [SM + "#0"]: logical[SM + "#0"] }) + ";";
+r = run(multi(), MODE("status") + "\n" + NESTED + "\n" + fb).result;
+assert.strictEqual(byWidget(r, 11).status, "in_sync");
+assert.strictEqual(byWidget(r, 13).status, "in_sync");
+assert.strictEqual(byWidget(r, 12).status, "differs", "instance 1 falls back to the bare type (RAM)");
+assert.strictEqual(r.results.filter(x => x.status === "missing").length, 0);
+// a widget whose ordinal has no entry is no_baseline (never compared against a neighbour)
+const part = "var DESIRED = " + JSON.stringify({ [SM + "#0"]: logical[SM + "#0"] }) + ";";
+r = run(multi(), MODE("sync") + "\n" + NESTED + "\n" + part);
+assert.strictEqual(byWidget(r.result, 12).status, "no_baseline");
+assert.strictEqual(byWidget(r.result, 22).status, "no_baseline");
+assert.ok(!r.writes.some(x => x.id === 22 || x.id === 23 || x.id === 32));
+assert.strictEqual(r.trees[21].groups.Appearance.keys.title, "CPU");
+// a logical key that exists on one panel only produces no writes and no error
+const lonely = { version: "x", panels: [{ id: 10, screen: 0, widgets: sm3([11, 12, 13], ["CPU", "GPU", "RAM"]) }, { id: 20, screen: 1, widgets: [] }] };
+s = run(lonely, MODE("sync") + "\n" + NESTED + "\n" + DL);
+assert.strictEqual(s.writes.length, 0);
+assert.deepStrictEqual(s.result.errors, []);
+assert.deepStrictEqual(s.result.results.filter(x => x.panel === 20).map(x => [x.status, x.instance]), [["missing", 0], ["missing", 1], ["missing", 2]]);
+// the other types are unaffected by the logical keys: a "type#0" key for icontasks matches the only icontasks widget
+const lk = {}; for (const x of primary.results) if (x.status === "master") lk[x.type + "#0"] = x.config;
+r = run(scenario(), MODE("status") + "\nvar DESIRED = " + JSON.stringify(lk) + ";").result;
+assert.strictEqual(find(r, 20, ICON).status, "in_sync");
+assert.strictEqual(find(r, 20, TRAY).status, "differs");
+assert.strictEqual(find(r, 30, TRAY).status, "missing");
+assert.strictEqual(find(r, 30, TRAY).instance, 0);
 
 console.log("mock_selftest: ok");

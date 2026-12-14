@@ -92,7 +92,9 @@ pub struct Config {
     pub vals: BTreeMap<String, Entry>,
 }
 
-/// What every participant of a widget type should look like, by widget plugin id.
+/// What every participant should look like, by logical widget key `type#n` (widget plugin id plus
+/// instance ordinal, see `WidgetResult::logical_key`; `sync.js` also accepts a bare plugin id as a
+/// fallback for every instance, which the app never produces).
 pub type Desired = BTreeMap<String, Config>;
 
 impl Config {
