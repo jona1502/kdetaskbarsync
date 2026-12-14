@@ -8,6 +8,12 @@
 //   var EXPECT  = { "<widget id>": "<fp>" };   compare-and-swap: a widget whose current fp differs is not written, result has stale: true
 //   var TARGETS = [ <panel id>, ... ];         writes are restricted to these panels (others are only read)
 //   var WATCH_NESTED = true;                   also watch the NESTED_TYPES (default false: they are neither read nor compared nor written)
+//   var ADD = [ { panel, type, instance, key, from } ];   MODE "sync" only: create these widgets BEFORE the normal per-widget writes (see addWidgets).
+//     key = "type#instance" must be in DESIRED (the new widget gets that config); type must be one of ADD_TYPES; panel must be on a screen >= 0, have
+//     a task manager and (if TARGETS is given) be targeted; instance must equal the number of widgets of the type the panel has (ordinals stay
+//     consecutive, so the caller lists the instances of a panel in ascending order). `from` is the panel whose layout is the model: the widget
+//     directly before the instance there (type + instance) is looked up on the target and the new widget is put right behind it.
+//     Result: "added": [ { panel, key, widget, index, positioned, repairedKeys?, verifiedInSync, error? } ] (one per entry, in order).
 // Without DESIRED (legacy): the first screen-0 panel with a watched widget is the master; only panels on screens > 0 are compared/written.
 // Legacy compares per type (the first widget of a type is the baseline of all of them), which would equalise several instances, so the
 // NESTED_TYPES are skipped in legacy mode even with WATCH_NESTED.
@@ -26,15 +32,19 @@
     var desired = (typeof DESIRED === "undefined") ? null : DESIRED;
     var expect = (typeof EXPECT === "undefined") ? null : EXPECT;
     var targets = (typeof TARGETS === "undefined") ? null : TARGETS;
+    var adds = (typeof ADD === "undefined") ? null : ADD;
     if (desired !== null && (typeof desired !== "object" || Array.isArray(desired))) throw new Error("DESIRED must be an object");
     if (expect !== null && (typeof expect !== "object" || Array.isArray(expect))) throw new Error("EXPECT must be an object");
     if (targets !== null && !Array.isArray(targets)) throw new Error("TARGETS must be an array");
+    if (adds !== null && !Array.isArray(adds)) throw new Error("ADD must be an array");
     // Launcher (start menu button) flavours are separate types like icontasks/taskmanager: only same-type widgets are compared.
     var LAUNCHER_TYPES = ["org.kde.plasma.kickoff", "org.kde.plasma.kicker", "org.kde.plasma.kickerdash"];
     // Types whose "launchers" reorder can be applied live (see liveReorder); everything else is written plainly.
     var TASK_TYPES = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager"];
     // Types whose config lives in nested groups (see readNested). Watched only with WATCH_NESTED: syncing them needs per-instance keys.
     var NESTED_TYPES = ["org.kde.plasma.systemmonitor"];
+    // The only types that are ever created (never a type that merely has a baseline).
+    var ADD_TYPES = ["org.kde.plasma.systemmonitor"];
     var watchNested = (typeof WATCH_NESTED !== "undefined") && WATCH_NESTED === true;
     var WATCHED = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager", "org.kde.plasma.systemtray"].concat(LAUNCHER_TYPES, watchNested ? NESTED_TYPES : []);
     // Nested types: groups (at any level) and root keys that are neither compared nor written (dialog state, geometry cache, preset marker).
@@ -313,12 +323,16 @@
 
     // Instance ordinal of every widget of a panel: 0-based position among the widgets of the same type, ordered by layout position
     // (w.index; p.widgets() is ordered by id instead). Widgets without a valid index (-1, just added) come after the others, by id.
+    // Layout position of a widget, -1 if it has none (just added) or it cannot be read.
+    function layoutIndex(w) {
+        var idx = -1;
+        try { idx = Number(w.index); } catch (e) { idx = -1; }
+        return idx >= 0 ? idx : -1;
+    }
     function instanceOrdinals(p) {
         var all = p.widgets(), byType = {}, out = {}, i;
         for (i = 0; i < all.length; i++) {
-            var idx = -1;
-            try { idx = Number(all[i].index); } catch (e) { idx = -1; }
-            if (!(idx >= 0)) idx = -1;
+            var idx = layoutIndex(all[i]);
             var t = all[i].type;
             if (!hasOwn(byType, t)) byType[t] = [];
             byType[t].push({ id: all[i].id, index: idx });
@@ -475,6 +489,106 @@
         }
         return r;
     }
+
+
+    // Widgets of a panel that have a layout position, in layout order.
+    function layoutOf(p) {
+        var all = p.widgets(), out = [];
+        for (var i = 0; i < all.length; i++) { var idx = layoutIndex(all[i]); if (idx >= 0) out.push({ w: all[i], index: idx }); }
+        out.sort(function (a, b) { return (a.index - b.index) || (a.w.id - b.w.id); });
+        return out;
+    }
+    // The widget directly before instance `instance` of `type` in the layout of panel `p`, as { type, instance }; null if there is none.
+    function predecessorOf(p, type, instance) {
+        var lay = layoutOf(p), ord = instanceOrdinals(p);
+        for (var i = 0; i < lay.length; i++) {
+            if (lay[i].w.type !== type || ord[String(lay[i].w.id)] !== instance) continue;
+            if (i === 0) return null;
+            return { type: lay[i - 1].w.type, instance: ord[String(lay[i - 1].w.id)] };
+        }
+        return null;
+    }
+    // The widget of panel `p` that is instance `anchor.instance` of `anchor.type` (null if there is none).
+    function findInstance(p, anchor) {
+        var lay = layoutOf(p), ord = instanceOrdinals(p);
+        for (var i = 0; i < lay.length; i++) if (lay[i].w.type === anchor.type && ord[String(lay[i].w.id)] === anchor.instance) return lay[i].w;
+        return null;
+    }
+    function firstTaskManager(p) {
+        var lay = layoutOf(p);
+        for (var i = 0; i < lay.length; i++) if (inArr(TASK_TYPES, lay[i].w.type)) return lay[i].w;
+        return null;
+    }
+    function findPanel(id) {
+        for (var i = 0; i < ps.length; i++) if (ps[i].id === id) return ps[i];
+        return null;
+    }
+    function countOfType(p, type) {
+        var all = p.widgets(), n = 0;
+        for (var i = 0; i < all.length; i++) if (all[i].type === type) n++;
+        return n;
+    }
+    // Why an ADD entry must not be executed, or null. Nothing is created for a refused entry.
+    function refuseAdd(a, p) {
+        if (!a || typeof a.panel !== "number" || typeof a.type !== "string" || typeof a.key !== "string" || typeof a.instance !== "number") return "malformed entry";
+        if (!inArr(ADD_TYPES, a.type)) return "type is not allowed to be added: " + a.type;
+        if (a.key !== a.type + "#" + a.instance) return "key does not match type and instance";
+        if (!p) return "no such panel";
+        if (p.screen < 0) return "panel is not on a screen";
+        if (targets !== null && !inArr(targets, p.id)) return "panel is not targeted";
+        if (!firstTaskManager(p)) return "panel has no task manager";
+        if (!hasOwn(baselines, a.key)) return "no desired config for " + a.key;
+        var have = countOfType(p, a.type);
+        if (have !== a.instance) return "instance ordinal mismatch: the panel has " + have + " widget(s) of the type";
+        return null;
+    }
+    // Creates the widgets of ADD (MODE "sync"). Per entry: add -> position -> config -> verify and repair, like the spike's full_sequence.js:
+    //  * the new widget has w.index -1 until it is placed, so the index is set AFTER the add, relative to a neighbour (never absolute, AppletOrder
+    //    is never written): behind the widget that precedes the instance on the model panel `from`, found here by type + instance; else
+    //    behind the first task manager ("taskmanager"); else it stays at the end ("end", the caller reports it);
+    //  * the config is written with writeNested (Appearance first, verify and repair, never arrays);
+    //  * the id of a created widget is reported even if a later step failed, so that nothing is orphaned silently.
+    function addWidgets() {
+        var done = [];
+        for (var ai = 0; ai < adds.length; ai++) {
+            var a = adds[ai], rec = { panel: a && a.panel, key: a && a.key, widget: null, index: null, positioned: null };
+            done.push(rec);
+            var p = a ? findPanel(a.panel) : null, why = refuseAdd(a, p);
+            if (why) { rec.error = why; continue; }
+            var model = null;
+            try {
+                var from = findPanel(a.from);
+                if (from && from.screen >= 0) model = predecessorOf(from, a.type, a.instance);
+            } catch (e) { model = null; }
+            var w;
+            try { w = p.addWidget(a.type); } catch (e) { rec.error = "addWidget failed: " + e; continue; }
+            rec.widget = w.id;
+            try {
+                var anchor = model ? findInstance(p, model) : null;
+                if (anchor && anchor.id === w.id) anchor = null;
+                rec.positioned = anchor ? "anchor" : "taskmanager";
+                if (!anchor) anchor = firstTaskManager(p);
+                if (anchor) {
+                    var want = layoutIndex(anchor) + 1;
+                    w.index = want;
+                    rec.index = layoutIndex(w);
+                    if (rec.index !== want) rec.positioned = "end";
+                } else rec.positioned = "end";
+                if (rec.positioned === "end") rec.index = layoutIndex(w);
+                var base = baselines[a.key], unresolved = [], sink = { changedKeys: [] };
+                writeNested(w, differ(base, readNested(w)), base, unresolved, sink);
+                if (sink.repairedKeys) rec.repairedKeys = sink.repairedKeys;
+                var left = differ(base, readNested(w));
+                rec.verifiedInSync = true;
+                for (var li = 0; li < left.length; li++) if (left[li].action === "write") rec.verifiedInSync = false;
+                if (!rec.verifiedInSync) rec.error = "config differs after writing";
+            } catch (e) { rec.error = String(e); }
+            try { w.currentConfigGroup = []; } catch (e) { /* the widget may be unusable */ }
+        }
+        result.added = done;
+    }
+
+    if (mode === "sync" && adds !== null && adds.length) addWidgets();
 
     var inst = {};   // widget id -> instance ordinal of the panel being processed
     var sorted = [];
