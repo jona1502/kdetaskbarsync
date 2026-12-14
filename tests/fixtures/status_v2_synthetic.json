@@ -17,6 +17,7 @@
             "screen": 0,
             "type": "org.kde.plasma.icontasks",
             "widget": 11,
+            "instance": 0,
             "status": "master",
             "changedKeys": [],
             "config": {
@@ -74,6 +75,7 @@
             "screen": 0,
             "type": "org.kde.plasma.systemtray",
             "widget": 12,
+            "instance": 0,
             "status": "master",
             "changedKeys": [],
             "config": {
@@ -143,6 +145,7 @@
             "screen": 0,
             "type": "org.kde.plasma.kickoff",
             "widget": 13,
+            "instance": 0,
             "status": "master",
             "changedKeys": [],
             "config": {
@@ -192,6 +195,7 @@
             "screen": 1,
             "type": "org.kde.plasma.icontasks",
             "widget": 21,
+            "instance": 0,
             "status": "differs",
             "changedKeys": [],
             "diffKeys": [
@@ -246,6 +250,7 @@
             "screen": 1,
             "type": "org.kde.plasma.systemtray",
             "widget": 22,
+            "instance": 0,
             "status": "differs",
             "changedKeys": [],
             "diffKeys": [
@@ -300,6 +305,7 @@
             "screen": 1,
             "type": "org.kde.plasma.kickoff",
             "widget": 23,
+            "instance": 0,
             "status": "differs",
             "changedKeys": [],
             "diffKeys": [
@@ -326,6 +332,7 @@
             "screen": 2,
             "type": "org.kde.plasma.icontasks",
             "widget": 31,
+            "instance": 0,
             "status": "differs",
             "changedKeys": [],
             "diffKeys": [

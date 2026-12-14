@@ -7,6 +7,7 @@
             "screen": 0,
             "type": "org.kde.plasma.icontasks",
             "widget": 11,
+            "instance": 0,
             "fp": "{\"launchers\":[\"applications:firefox.desktop\",\"preferred://filemanager\",\"applications:org.kde.konsole.desktop\",\"[a-uuid,b-uuid]\\napplications:kate.desktop\",\"applications:x.desktop?foo=1&bar=2\"],\"maxStripes\":[\"1\"]}"
         },
         {
@@ -14,6 +15,7 @@
             "screen": 0,
             "type": "org.kde.plasma.systemtray",
             "widget": 12,
+            "instance": 0,
             "fp": "{\"extraItems\":[\"org.kde.plasma.battery\",\"org.kde.plasma.networkmanagement\",\"org.kde.plasma.volume\"],\"hiddenItems\":[\"org.kde.plasma.clipboard\"],\"knownItems\":[\"org.kde.plasma.volume\"],\"scaleIconsToFit\":[\"true\"]}"
         },
         {
@@ -21,6 +23,7 @@
             "screen": 0,
             "type": "org.kde.plasma.kickoff",
             "widget": 13,
+            "instance": 0,
             "fp": "{\"icon\":[\"steam_icon_730\"],\"systemFavorites\":[\"suspend\",\"hibernate\",\"reboot\",\"shutdown\"]}"
         },
         {
@@ -28,6 +31,7 @@
             "screen": 1,
             "type": "org.kde.plasma.icontasks",
             "widget": 21,
+            "instance": 0,
             "fp": "{\"launchers\":[\"applications:firefox.desktop\",\"preferred://filemanager\",\"applications:org.kde.konsole.desktop\",\"[a-uuid,b-uuid]\\napplications:kate.desktop\",\"applications:x.desktop?foo=1&bar=2\"],\"maxStripes\":[\"1\"]}"
         },
         {
@@ -35,6 +39,7 @@
             "screen": 1,
             "type": "org.kde.plasma.systemtray",
             "widget": 22,
+            "instance": 0,
             "fp": "{\"extraItems\":[\"org.kde.plasma.volume\"],\"hiddenItems\":[\"org.kde.plasma.clipboard\"],\"knownItems\":[\"org.kde.plasma.volume\"]}"
         },
         {
@@ -42,6 +47,7 @@
             "screen": 1,
             "type": "org.kde.plasma.kickoff",
             "widget": 23,
+            "instance": 0,
             "fp": "{}"
         },
         {
@@ -49,6 +55,7 @@
             "screen": 2,
             "type": "org.kde.plasma.icontasks",
             "widget": 31,
+            "instance": 0,
             "fp": "{\"launchers\":[\"applications:firefox.desktop\"],\"maxStripes\":[\"2\"]}"
         }
     ],
