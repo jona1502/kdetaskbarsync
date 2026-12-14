@@ -16,6 +16,7 @@ use crate::instance::{self, Instance};
 use crate::state::{SourceMode, State};
 use crate::tray::TrayHandle;
 use crate::ui::{Ui, UiCommand, UiHandle, ViewState};
+use crate::updater::{self, Settings, UpdateHandle};
 use crate::view::ViewModel;
 use crate::watcher::{self, ConfigWatcher, WatcherHandle};
 use crate::{EXIT_ERROR, EXIT_IN_SYNC, WATCH_DEBOUNCE};
@@ -156,6 +157,25 @@ fn dispatch(
     let _ = shared.ui.quit();
 }
 
+/// Starts the update checker thread; a failure to start only disables update checks.
+fn start_update_checker(
+    state: &State,
+    record: impl Fn(u64) + Send + 'static,
+) -> Option<UpdateHandle> {
+    let settings = Settings {
+        enabled: state.update_check,
+        ignored_tag: state.ignored_version.clone(),
+        last_check: state.last_check,
+    };
+    match updater::spawn(settings, record) {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            eprintln!("kdetaskbarsync: could not start the update checker: {e}");
+            None
+        }
+    }
+}
+
 /// Runs the tray app until "Beenden". Returns the process exit code.
 pub fn run() -> u8 {
     let (commands_tx, commands_rx) = mpsc::channel::<UiCommand>();
@@ -216,6 +236,7 @@ pub fn run() -> u8 {
             });
         }
     };
+    let state_for_updater = state.clone();
     let worker = match app::spawn(state, false, observer) {
         Ok(worker) => worker,
         Err(e) => {
@@ -223,6 +244,13 @@ pub fn run() -> u8 {
             return EXIT_ERROR;
         }
     };
+    // The checker only reports successful checks; the worker owns and saves the state file.
+    // Kept until the end of `run`: dropping the last handle ends the thread.
+    let to_worker = worker.sender();
+    let _updater = start_update_checker(&state_for_updater, move |at| {
+        // A send only fails once the worker has ended (shutdown).
+        let _ = to_worker.send(Msg::SetLastCheck(at));
+    });
     let watcher = watcher::default_config_path()
         .and_then(ConfigWatcher::new)
         .and_then(|w| w.spawn(WATCH_DEBOUNCE, worker.sender()));

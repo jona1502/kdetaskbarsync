@@ -53,13 +53,10 @@ pub struct State {
     /// Poll interval in ms, 0 = off.
     pub poll_ms: u32,
     /// Whether the update check is enabled.
-    #[allow(dead_code)] // used by the update check (Phase 7)
     pub update_check: bool,
     /// Release tag the user chose to ignore, e.g. `v0.3.0`.
-    #[allow(dead_code)] // used by the update check (Phase 7)
     pub ignored_version: Option<String>,
     /// Unix seconds of the last successful update check, 0 = never.
-    #[allow(dead_code)] // used by the update check (Phase 7)
     pub last_check: u64,
 }
 
