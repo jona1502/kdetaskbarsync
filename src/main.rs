@@ -20,6 +20,7 @@ mod state;
 mod tray;
 mod tray_app;
 mod ui;
+mod update;
 mod view;
 mod watcher;
 
