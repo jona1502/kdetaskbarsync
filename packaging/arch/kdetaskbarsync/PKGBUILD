@@ -6,7 +6,7 @@ pkgdesc='Keeps pinned apps, taskbar settings and the system tray in sync across 
 arch=('x86_64')
 url='https://github.com/jona1502/kdetaskbarsync'
 license=('MIT')
-depends=('plasma-workspace' 'fontconfig' 'libxkbcommon' 'wayland' 'gcc-libs')
+depends=('plasma-workspace' 'curl' 'fontconfig' 'libxkbcommon' 'wayland' 'gcc-libs')
 makedepends=('cargo' 'git')
 conflicts=('kdetaskbarsync-git')
 source=("$pkgname::git+$url.git#tag=v$pkgver")
