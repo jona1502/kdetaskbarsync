@@ -4,10 +4,13 @@
 //   var DESIRED = { "<widget plugin id>": { keys: [..], vals: { k: { list, set, v } } }, ... };   what every participant must look like
 //   var EXPECT  = { "<widget id>": "<fp>" };   compare-and-swap: a widget whose current fp differs is not written, result has stale: true
 //   var TARGETS = [ <panel id>, ... ];         writes are restricted to these panels (others are only read)
+//   var WATCH_NESTED = true;                   also watch the NESTED_TYPES (default false: they are neither read nor compared nor written)
 // Without DESIRED (legacy): the first screen-0 panel with a watched widget is the master; only panels on screens > 0 are compared/written.
 // With DESIRED: statuses are relative to DESIRED (types without an entry: "no_baseline"); every widget of those types on every panel with
 // screen >= 0 (including screen 0) is a participant and is written when its canonical form (see canonOf) differs.
 // Pure reorders of "launchers" (same entries, other order) are applied live in "sync" (see liveReorder).
+// NESTED_TYPES (systemmonitor) keep their config in nested groups. They are read recursively from the applet's root group into flat keys
+// "Group/Subgroup|key" (root keys: "|key"); values are always plain strings (see readNested). Written per group, see writeNested.
 // Every widget result also carries "config" (typed [General] map), "canon" (canonical comparison form) and "fp" (fingerprint of canon).
 // Prints exactly one JSON object.  Wrapped in an IIFE so nothing leaks into plasmashell's global scope.
 (function () {
@@ -23,7 +26,15 @@
     var LAUNCHER_TYPES = ["org.kde.plasma.kickoff", "org.kde.plasma.kicker", "org.kde.plasma.kickerdash"];
     // Types whose "launchers" reorder can be applied live (see liveReorder); everything else is written plainly.
     var TASK_TYPES = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager"];
-    var WATCHED = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager", "org.kde.plasma.systemtray"].concat(LAUNCHER_TYPES);
+    // Types whose config lives in nested groups (see readNested). Watched only with WATCH_NESTED: syncing them needs per-instance keys.
+    var NESTED_TYPES = ["org.kde.plasma.systemmonitor"];
+    var watchNested = (typeof WATCH_NESTED !== "undefined") && WATCH_NESTED === true;
+    var WATCHED = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager", "org.kde.plasma.systemtray"].concat(LAUNCHER_TYPES, watchNested ? NESTED_TYPES : []);
+    // Nested types: groups (at any level) and root keys that are neither compared nor written (dialog state, geometry cache, preset marker).
+    var NESTED_SKIP_GROUPS = ["ConfigDialog"];
+    var NESTED_SKIP_ROOT_KEYS = ["popupWidth", "popupHeight", "CurrentPreset"];
+    // Nested writes are verified and repaired (writing FaceGrid/Appearance|chartFace also overwrites Appearance|chartFace).
+    var NESTED_REPAIR_ROUNDS = 3;
     // Keys that are StringList in the applets' main.xml (cannot be read from disk here: schemas are compiled in).
     // Tray lists are sets (order irrelevant), launchers/blacklists keep their order.
     // systemFavorites (launcher) is the order of the power buttons.
@@ -46,6 +57,11 @@
 
     function copyList(v) { var r = []; if (v === null || v === undefined) return r; for (var i = 0; i < v.length; i++) r.push(String(v[i])); return r; }
     function inArr(a, x) { return a.indexOf(x) >= 0; }
+    // Flat key of a nested type ("Group/Sub|key"); no [General] key of the other types contains "|".
+    // The key tables below (lists, defaults, ignored keys, launcher lists) only apply to keys that are not nested.
+    function isNestedKey(k) { return k.indexOf("|") >= 0; }
+    // Reader problems (e.g. unusable group names), reported once per message in the result's errors.
+    var readErrors = {};
 
     // Read [General] of a widget as { keys: [..], vals: {k: {list: bool, set: bool, v: string|array}} }
     function readGeneral(w) {
@@ -63,6 +79,37 @@
         }
         return res;
     }
+    // Read a nested type: the whole config tree below the applet's root group as flat keys "Group/Sub|key" (the group path joined with "/",
+    // then "|", then the key name; key names may contain "/" and "|", group names neither). Values are ALWAYS plain strings
+    // (String(readConfig(k)), never the list heuristic or readConfig(k, [])): the applets store JSON strings such as highPrioritySensorIds,
+    // and only an untouched string round-trips bit-identically. Skipped: NESTED_SKIP_GROUPS, NESTED_SKIP_ROOT_KEYS.
+    function readNested(w) {
+        var res = { keys: [], vals: {} };
+        function walk(path) {
+            w.currentConfigGroup = path;
+            var keys = copyList(w.configKeys), subs = copyList(w.configGroups), prefix = path.join("/"), i;   // lazy wrappers: copy immediately
+            for (i = 0; i < keys.length; i++) {
+                if (path.length === 0 && inArr(NESTED_SKIP_ROOT_KEYS, keys[i])) continue;
+                var flat = prefix + "|" + keys[i];
+                res.keys.push(flat);
+                res.vals[flat] = { list: false, set: false, v: String(w.readConfig(keys[i])) };
+            }
+            for (i = 0; i < subs.length; i++) {   // the keys above are read before descending: currentConfigGroup changes
+                if (inArr(NESTED_SKIP_GROUPS, subs[i])) continue;
+                if (subs[i].indexOf("/") >= 0 || subs[i].indexOf("|") >= 0) {
+                    readErrors["widget " + w.id + ": group name not supported, skipped: " + (prefix ? prefix + "/" : "") + subs[i]] = 1;
+                    continue;
+                }
+                walk(path.concat([subs[i]]));
+            }
+        }
+        walk([]);
+        w.currentConfigGroup = [];
+        return res;
+    }
+    // Reads the config of a widget the way its type needs it.
+    function readWidget(w) { return inArr(NESTED_TYPES, w.type) ? readNested(w) : readGeneral(w); }
+
     // Canonical form of one launcher entry, used only for comparison:
     //  1. an optional activity prefix "[uuid,uuid]\n" stays, with the uuids sorted;
     //  2. a "iconData" query parameter is dropped (other parameters stay);
@@ -89,7 +136,7 @@
     }
     // True if the entry holds exactly the known default of its key (a scalar or a one-element list).
     function isDefault(k, e) {
-        if (!hasOwn(DEFAULTS, k)) return false;
+        if (isNestedKey(k) || !hasOwn(DEFAULTS, k)) return false;
         var a = e.list ? copyList(e.v) : [String(e.v)];
         return a.length === 1 && a[0] === DEFAULTS[k];
     }
@@ -97,10 +144,11 @@
     // A scalar and a one-element list are equal; set-lists are sorted; ordered lists keep their order.
     function canonValue(k, e) {
         var a;
-        if (inArr(IGNORED_KEYS, k) || isDefault(k, e)) return [];
+        var nested = isNestedKey(k);
+        if ((!nested && inArr(IGNORED_KEYS, k)) || isDefault(k, e)) return [];
         if (e.list) a = copyList(e.v);
         else a = (e.v === "" || e.v === null || e.v === undefined) ? [] : [String(e.v)];
-        if (inArr(LAUNCHER_LISTS, k)) for (var i = 0; i < a.length; i++) a[i] = normLauncher(a[i]);
+        if (!nested && inArr(LAUNCHER_LISTS, k)) for (var i = 0; i < a.length; i++) a[i] = normLauncher(a[i]);
         if (e.list && e.set) a.sort();
         return a;
     }
@@ -122,7 +170,7 @@
         return "{" + parts.join(",") + "}";
     }
     // Reads a widget and returns { config, canon, fp }.
-    function fingerprint(w) { return describe(readGeneral(w)); }
+    function fingerprint(w) { return describe(readWidget(w)); }
     function describe(config) { var c = canonOf(config); return { config: config, canon: c, fp: fpOf(c) }; }
     function annotate(r, config) { var d = describe(config); r.config = d.config; r.canon = d.canon; r.fp = d.fp; }
 
@@ -140,14 +188,14 @@
         var names = Object.keys(all).sort();
         for (i = 0; i < names.length; i++) {
             var k = names[i], me = m.vals[k], te = t.vals[k];
-            if (inArr(IGNORED_KEYS, k)) continue;
+            if (!isNestedKey(k) && inArr(IGNORED_KEYS, k)) continue;
             if (me && isDefault(k, me)) me = undefined;   // a known default equals a missing key
             if (te && isDefault(k, te)) te = undefined;
             if (me) {
                 var tcmp = te;
                 if (!te) tcmp = { list: me.list, set: me.set, v: me.list ? [] : "" };   // missing target == empty
                 if (te && te.list !== me.list) {   // type heuristic disagreement (e.g. single-element list)
-                    var asList = me.list || inArr(SET_LISTS, k) || inArr(ORDERED_LISTS, k);
+                    var asList = me.list || (!isNestedKey(k) && (inArr(SET_LISTS, k) || inArr(ORDERED_LISTS, k)));
                     tcmp = asList ? { list: true, set: me.set, v: te.v === "" ? [] : (te.list ? te.v : [te.v]) } : te;
                 }
                 if (norm(me) !== norm(tcmp)) {
@@ -159,8 +207,8 @@
             } else if (te && !isEmpty(te)) {
                 // master lacks the key, target has a non-empty value
                 if (te.list) out.push({ key: k, action: "write", list: true, value: [] });
-                else if (hasOwn(DEFAULTS, k)) out.push({ key: k, action: "write", list: false, value: DEFAULTS[k] });   // back to the default
-                else if (WRITE_EMPTY_FOR_MISSING_SCALARS) out.push({ key: k, action: "write", list: false, value: "" });
+                else if (!isNestedKey(k) && hasOwn(DEFAULTS, k)) out.push({ key: k, action: "write", list: false, value: DEFAULTS[k] });   // back to the default
+                else if (WRITE_EMPTY_FOR_MISSING_SCALARS && !isNestedKey(k)) out.push({ key: k, action: "write", list: false, value: "" });
                 else out.push({ key: k, action: "unresolved", list: false, value: "" });
             }
         }
@@ -182,11 +230,12 @@
                 var ro = me.list && !me.set && mc.length === tc.length && JSON.stringify(mc.slice().sort()) === JSON.stringify(tc.slice().sort());
                 out.push({ key: k, action: "write", list: me.list, value: me.list ? copyList(me.v) : String(me.v), reorderOnly: ro });
             } else if (te.list) out.push({ key: k, action: "write", list: true, value: [] });   // baseline lacks the key, target has a list
-            else if (hasOwn(DEFAULTS, k)) out.push({ key: k, action: "write", list: false, value: DEFAULTS[k] });   // back to the default
-            else out.push({ key: k, action: "unresolved", list: false, value: "" });            // scalars cannot be deleted
+            else if (!isNestedKey(k) && hasOwn(DEFAULTS, k)) out.push({ key: k, action: "write", list: false, value: DEFAULTS[k] });   // back to the default
+            else out.push({ key: k, action: "unresolved", list: false, value: "" });            // scalars cannot be deleted (nested keys never get "")
         }
         return out;
     }
+    function flushReadErrors(into) { for (var m in readErrors) if (hasOwn(readErrors, m)) into.push(m); }
     function hasOwn(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
 
     // Applies a pure reorder of "launchers" live. A plain write changes the config but not the bar: the view order comes from
@@ -224,6 +273,7 @@
                 } catch (e) { fpOut.errors.push("panel " + fpp.id + " widget " + fw.id + ": " + e); }
             }
         }
+        flushReadErrors(fpOut.errors);
         print(JSON.stringify(fpOut));
         return;
     }
@@ -253,7 +303,7 @@
         for (var wi = 0; wi < mws.length; wi++) {
             var mw = mws[wi];
             if (inArr(WATCHED, mw.type) && !baselines[mw.type]) {
-                baselines[mw.type] = readGeneral(mw); btypes.push(mw.type);
+                baselines[mw.type] = readWidget(mw); btypes.push(mw.type);
                 var mr = { panel: masterPanel.id, screen: 0, type: mw.type, widget: mw.id, status: "master", changedKeys: [] };
                 annotate(mr, baselines[mw.type]);
                 result.results.push(mr);
@@ -266,7 +316,7 @@
     function handleWidget(p, w, type, base, canWrite) {
         var r = { panel: p.id, screen: p.screen, type: type, widget: w.id, status: "in_sync", changedKeys: [] };
         try {
-            var t = readGeneral(w);
+            var t = readWidget(w);
             var d = differ(base, t), di;
             var unresolved = [];
             if (d.length) {
@@ -296,14 +346,14 @@
                     if (d[di].reorderOnly) { if (!r.reorderOnlyKeys) r.reorderOnlyKeys = []; r.reorderOnlyKeys.push(d[di].key); }
                 }
                 // verify
-                var after = differ(base, readGeneral(w));
+                var after = differ(base, readWidget(w));
                 r.verifiedInSync = true;
                 for (di = 0; di < after.length; di++) if (after[di].action === "write") r.verifiedInSync = false;
             }
             for (di = 0; di < d.length; di++) if (d[di].action === "unresolved" && unresolved.indexOf(d[di].key) < 0) unresolved.push(d[di].key);
             if (unresolved.length) r.unresolvedKeys = unresolved;
             w.currentConfigGroup = [];
-            annotate(r, r.changedKeys.length ? readGeneral(w) : t);   // state after this run's writes
+            annotate(r, r.changedKeys.length ? readWidget(w) : t);   // state after this run's writes
             w.currentConfigGroup = [];
         } catch (e) {
             r.status = "error"; r.error = String(e);
@@ -315,7 +365,7 @@
     // Reads a widget that has no baseline (desired mode) and reports its state.
     function handleNoBaseline(p, w, type) {
         var r = { panel: p.id, screen: p.screen, type: type, widget: w.id, status: "no_baseline", changedKeys: [] };
-        try { annotate(r, readGeneral(w)); w.currentConfigGroup = []; } catch (e) {
+        try { annotate(r, readWidget(w)); w.currentConfigGroup = []; } catch (e) {
             r.status = "error"; r.error = String(e);
             result.errors.push("panel " + p.id + " widget " + w.id + ": " + e);
         }
@@ -345,5 +395,6 @@
             if (!found && base) result.results.push({ panel: p.id, screen: p.screen, type: type, widget: null, status: "missing", changedKeys: [] });
         }
     }
+    flushReadErrors(result.errors);
     print(JSON.stringify(result));
 })();

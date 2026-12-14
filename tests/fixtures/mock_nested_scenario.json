@@ -1,0 +1,185 @@
+{
+ "version": "6.8.4",
+ "panels": [
+  {
+   "id": 10,
+   "screen": 0,
+   "widgets": [
+    {
+     "id": 11,
+     "type": "org.kde.plasma.icontasks",
+     "config": {
+      "launchers": [
+       "applications:firefox.desktop"
+      ],
+      "maxStripes": "1"
+     }
+    },
+    {
+     "id": 12,
+     "type": "org.kde.plasma.systemmonitor",
+     "config": {},
+     "rootKeys": {
+      "CurrentPreset": "org.kde.plasma.systemmonitor",
+      "popupWidth": "500",
+      "popupHeight": "300"
+     },
+     "groups": {
+      "Appearance": {
+       "keys": {
+        "chartFace": "org.kde.ksysguard.textonly",
+        "title": "CPU"
+       }
+      },
+      "Sensors": {
+       "keys": {
+        "highPrioritySensorIds": "[\"cpu/all/usage\",\"cpu/all/averageTemperature\"]",
+        "totalSensors": "[\"cpu/all/usage\"]"
+       }
+      },
+      "SensorColors": {
+       "keys": {
+        "cpu/all/usage": "61,174,233",
+        "cpu/all/averageTemperature": "246,116,0"
+       }
+      },
+      "SensorLabels": {
+       "keys": {
+        "cpu/all/usage": "Usage",
+        "cpu/all/averageTemperature": "Temp"
+       }
+      },
+      "ConfigDialog": {
+       "keys": {
+        "DialogWidth": "800",
+        "DialogHeight": "600"
+       }
+      },
+      "org.kde.ksysguard.textonly": {
+       "groups": {
+        "General": {
+         "keys": {
+          "groupByTotal": "true"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "id": 13,
+     "type": "org.kde.plasma.systemmonitor",
+     "config": {},
+     "rootKeys": {
+      "CurrentPreset": "org.kde.plasma.systemmonitor",
+      "popupWidth": "500",
+      "popupHeight": "300"
+     },
+     "groups": {
+      "Appearance": {
+       "keys": {
+        "chartFace": "org.kde.ksysguard.textonly",
+        "showTitle": "false"
+       }
+      },
+      "Sensors": {
+       "keys": {
+        "highPrioritySensorIds": "[\"gpu/gpu0/usage\",\"gpu/gpu0/temperature\"]",
+        "totalSensors": "[\"gpu/gpu0/usage\"]"
+       }
+      },
+      "SensorColors": {
+       "keys": {
+        "gpu/gpu0/usage": "61,174,233"
+       }
+      },
+      "ConfigDialog": {
+       "keys": {
+        "DialogWidth": "800",
+        "DialogHeight": "600"
+       }
+      },
+      "FaceGrid": {
+       "groups": {
+        "Appearance": {
+         "keys": {
+          "chartFace": "org.kde.ksysguard.linechart",
+          "showTitle": "false"
+         }
+        },
+        "Sensors": {
+         "keys": {
+          "highPrioritySensorIds": "[\"gpu/gpu0/fan1\"]"
+         }
+        },
+        "SensorColors": {
+         "keys": {
+          "gpu/gpu0/fan1": "200,0,0"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "id": 14,
+     "type": "org.kde.plasma.systemmonitor",
+     "config": {},
+     "rootKeys": {
+      "CurrentPreset": "org.kde.plasma.systemmonitor"
+     },
+     "groups": {
+      "Appearance": {
+       "keys": {
+        "chartFace": "org.kde.ksysguard.piechart",
+        "title": "RAM"
+       }
+      },
+      "Sensors": {
+       "keys": {
+        "highPrioritySensorIds": "[\"memory/physical/used\"]"
+       }
+      },
+      "ConfigDialog": {
+       "keys": {
+        "DialogWidth": "800",
+        "DialogHeight": "600"
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "id": 20,
+   "screen": 1,
+   "widgets": [
+    {
+     "id": 21,
+     "type": "org.kde.plasma.icontasks",
+     "config": {
+      "launchers": [
+       "applications:firefox.desktop"
+      ],
+      "maxStripes": "1"
+     }
+    },
+    {
+     "id": 22,
+     "type": "org.kde.plasma.systemmonitor",
+     "config": {},
+     "rootKeys": {
+      "CurrentPreset": "org.kde.plasma.systemmonitor"
+     },
+     "groups": {
+      "Appearance": {
+       "keys": {
+        "chartFace": "org.kde.ksysguard.piechart"
+       }
+      }
+     }
+    }
+   ]
+  }
+ ]
+}
