@@ -1,13 +1,19 @@
 // kdetaskbarsync: status / sync of widget [General] config between Plasma panels.
 // Embedded via include_str! by the Rust app; the caller prepends literal lines (all but MODE optional):
 //   var MODE = "status";  or  "sync";  or  "fp";   ("fp": lean read-only mode, only the fingerprint of every participant widget, for polling)
-//   var DESIRED = { "<widget plugin id>": { keys: [..], vals: { k: { list, set, v } } }, ... };   what every participant must look like
+//   var DESIRED = { "<widget plugin id>#<n>": { keys: [..], vals: { k: { list, set, v } } }, ... };   what every participant must look like
+//     Keys are logical keys "type#n" (n = instance ordinal of the widget among those of its type on a panel, see instanceOrdinals): a widget
+//     is compared with DESIRED["type#<its ordinal>"]. Only for backward compatibility a bare "type" key is the fallback for every instance
+//     of the type that has no "type#n" entry of its own (callers that know the ordinals never rely on it).
 //   var EXPECT  = { "<widget id>": "<fp>" };   compare-and-swap: a widget whose current fp differs is not written, result has stale: true
 //   var TARGETS = [ <panel id>, ... ];         writes are restricted to these panels (others are only read)
 //   var WATCH_NESTED = true;                   also watch the NESTED_TYPES (default false: they are neither read nor compared nor written)
 // Without DESIRED (legacy): the first screen-0 panel with a watched widget is the master; only panels on screens > 0 are compared/written.
-// With DESIRED: statuses are relative to DESIRED (types without an entry: "no_baseline"); every widget of those types on every panel with
-// screen >= 0 (including screen 0) is a participant and is written when its canonical form (see canonOf) differs.
+// Legacy compares per type (the first widget of a type is the baseline of all of them), which would equalise several instances, so the
+// NESTED_TYPES are skipped in legacy mode even with WATCH_NESTED.
+// With DESIRED: statuses are relative to DESIRED (widgets without an entry: "no_baseline"); every widget of the watched types on every panel
+// with screen >= 0 (including screen 0) is a participant and is written when its canonical form (see canonOf) differs. A logical key of DESIRED
+// that has no widget with that ordinal on a panel is reported there as "missing" (with its "instance"); nothing is written for it.
 // Pure reorders of "launchers" (same entries, other order) are applied live in "sync" (see liveReorder).
 // NESTED_TYPES (systemmonitor) keep their config in nested groups. They are read recursively from the applet's root group into flat keys
 // "Group/Subgroup|key" (root keys: "|key"); values are always plain strings (see readNested). Written per group, see writeNested.
@@ -352,34 +358,56 @@
     // primary / master panel: screen 0 (prefer one that contains a watched widget)
     var masterPanel = null, cands = [];
     for (var pi = 0; pi < ps.length; pi++) if (ps[pi].screen === 0) cands.push(ps[pi]);
-    function hasWatched(p) { var ws = p.widgets(); for (var i = 0; i < ws.length; i++) if (inArr(WATCHED, ws[i].type)) return true; return false; }
+    // legacy mode never looks at the nested types (see the header), so they do not make a panel the master either
+    var masterTypes = [];
+    for (var mti = 0; mti < WATCHED.length; mti++) if (desired !== null || !inArr(NESTED_TYPES, WATCHED[mti])) masterTypes.push(WATCHED[mti]);
+    function hasWatched(p) { var ws = p.widgets(); for (var i = 0; i < ws.length; i++) if (inArr(masterTypes, ws[i].type)) return true; return false; }
     for (var ci = 0; ci < cands.length && !masterPanel; ci++) if (hasWatched(cands[ci])) masterPanel = cands[ci];
     if (masterPanel) result.primary = { panel: masterPanel.id, screen: 0 };
     if (!masterPanel && cands.length) masterPanel = cands[0];   // legacy "master": falls back to a panel without watched widgets
     // no panel on screen 0: primary and master stay null, nothing is compared or written (legacy mode)
     if (masterPanel) result.master = { panel: masterPanel.id, screen: 0, candidates: cands.length };
 
-    // baselines: what widgets of a type are compared against
+    // baselines: what widgets are compared against. Desired mode: keyed like DESIRED ("type#n", or the bare type as fallback);
+    // legacy: keyed by the bare type (the first widget of the type on the master panel).
+    // A logical key "type#n" as { type, instance }; a bare type gives instance null.
+    function parseKey(k) {
+        var m = /^(.*)#(\d+)$/.exec(k);
+        return m ? { type: m[1], instance: Number(m[2]) } : { type: k, instance: null };
+    }
     var baselines = {}, btypes = [], ti;
     if (desired !== null) {
-        for (ti = 0; ti < WATCHED.length; ti++) {
-            var dt = WATCHED[ti], de = hasOwn(desired, dt) ? desired[dt] : null;
-            if (!de) continue;
-            if (!Array.isArray(de.keys) || !de.vals || typeof de.vals !== "object") throw new Error("DESIRED[" + dt + "] needs keys and vals");
-            baselines[dt] = de; btypes.push(dt);
+        for (var dk in desired) {
+            if (!hasOwn(desired, dk) || !inArr(WATCHED, parseKey(dk).type)) continue;
+            var de = desired[dk];
+            if (!de || !Array.isArray(de.keys) || !de.vals || typeof de.vals !== "object") throw new Error("DESIRED[" + dk + "] needs keys and vals");
+            baselines[dk] = de;
         }
     } else {
         // legacy: first widget of each type on the master panel; the master widgets are reported as "master"
         var mws = masterPanel ? masterPanel.widgets() : [], minst = masterPanel ? instanceOrdinals(masterPanel) : {};
         for (var wi = 0; wi < mws.length; wi++) {
             var mw = mws[wi];
-            if (inArr(WATCHED, mw.type) && !baselines[mw.type]) {
+            if (inArr(masterTypes, mw.type) && !baselines[mw.type]) {
                 baselines[mw.type] = readWidget(mw); btypes.push(mw.type);
                 var mr = { panel: masterPanel.id, screen: 0, type: mw.type, widget: mw.id, instance: minst[String(mw.id)], status: "master", changedKeys: [] };
                 annotate(mr, baselines[mw.type]);
                 result.results.push(mr);
             }
         }
+    }
+    // The baseline of the widget with ordinal n of a type, or null.
+    function baseFor(type, n) {
+        if (desired === null) return baselines[type] || null;
+        var k = type + "#" + n;
+        if (hasOwn(baselines, k)) return baselines[k];
+        return hasOwn(baselines, type) ? baselines[type] : null;
+    }
+    // Logical keys of the baselines for a type that name an ordinal (sorted by ordinal).
+    function ordinalsOf(type) {
+        var out = [];
+        for (var k in baselines) if (hasOwn(baselines, k)) { var pk = parseKey(k); if (pk.type === type && pk.instance !== null) out.push(pk.instance); }
+        return out.sort(function (a, b) { return a - b; });
     }
     var differ = desired !== null ? diffCanon : diff;
 
@@ -463,14 +491,25 @@
         inst = instanceOrdinals(p);
         var types = desired === null ? btypes : WATCHED;
         for (ti = 0; ti < types.length; ti++) {
-            var type = types[ti], base = baselines[type] || null, found = 0;
+            var type = types[ti], found = 0, present = {};
             for (wi = 0; wi < ws.length; wi++) {
                 var w = ws[wi];
                 if (w.type !== type) continue;
                 found++;
+                var ord = inst[String(w.id)], base = baseFor(type, ord);
+                present[ord] = 1;
                 result.results.push(base ? handleWidget(p, w, type, base, canWrite) : handleNoBaseline(p, w, type));
             }
-            if (!found && base) result.results.push({ panel: p.id, screen: p.screen, type: type, widget: null, status: "missing", changedKeys: [] });
+            if (desired === null) {
+                if (!found) result.results.push({ panel: p.id, screen: p.screen, type: type, widget: null, status: "missing", changedKeys: [] });
+                continue;
+            }
+            var wanted = ordinalsOf(type);
+            for (var oi = 0; oi < wanted.length; oi++)
+                if (!hasOwn(present, wanted[oi])) result.results.push({ panel: p.id, screen: p.screen, type: type, widget: null, instance: wanted[oi], status: "missing", changedKeys: [] });
+            // bare-type fallback baseline and no widget of the type at all (and no "type#0" entry that already reported it)
+            if (!found && hasOwn(baselines, type) && !hasOwn(baselines, type + "#0"))
+                result.results.push({ panel: p.id, screen: p.screen, type: type, widget: null, instance: 0, status: "missing", changedKeys: [] });
         }
     }
     flushReadErrors(result.errors);
