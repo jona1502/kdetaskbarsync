@@ -176,12 +176,12 @@ Entscheidungen:
 - Fehlende Widgets aus einer Whitelist (vorerst nur `org.kde.plasma.systemmonitor`) werden auf den anderen Panels angelegt. Kein allgemeiner Layout-Sync.
 - Zuordnung mehrerer Widgets desselben Typs über ihre Reihenfolge im Panel (`w.index`): logischer Schlüssel `type#n`, nicht die Widget-ID.
 - Position relativ zum Nachbarn im Master-Panel (z. B. direkt hinter der Taskleiste), gesetzt über `w.index`; `AppletOrder` wird nie direkt geschrieben.
-- Config in verschachtelten Gruppen (`Appearance`, `Sensors`, `SensorColors`, `SensorLabels`, `<faceId>/General`, `FaceGrid/*`) wird als flache Schlüssel `Gruppe/Untergruppe/key` modelliert. Werte in verschachtelten Gruppen werden immer als String gelesen, verglichen und geschrieben (`highPrioritySensorIds` ist ein JSON-String). Nicht gesynct: `ConfigDialog`, `popupWidth`, `popupHeight`, `CurrentPreset`.
+- Config in verschachtelten Gruppen (`Appearance`, `Sensors`, `SensorColors`, `SensorLabels`, `<faceId>/General`, `FaceGrid/*`) wird als flache Schlüssel `Gruppe/Untergruppe|key` modelliert (Pfad mit `/` verbunden, dann `|`, dann der Key-Name, der selbst `/` enthalten darf, z. B. `SensorColors|cpu/all/usage`; Root-Keys als `|key`). Werte in verschachtelten Gruppen werden immer als String gelesen, verglichen und geschrieben (`highPrioritySensorIds` ist ein JSON-String). Nicht gesynct: `ConfigDialog`, `popupWidth`, `popupHeight`, `CurrentPreset`.
 - Entfernt werden nur Widgets, die der Sync selbst angelegt hat, und nur, wenn das Gegenstück auf dem Master gelöscht wurde. Eigene Widgets des Users werden nie entfernt.
 
 Tasks:
 - [x] Spike: Schreibtest live (`addWidget`, `w.index`, verschachtelte Config, `remove`); Ergebnisse in `docs/systemmonitor-findings.md`
-- [ ] Verschachtelte Config-Gruppen in `sync.js`, `config.rs` und Mock
+- [x] Verschachtelte Config-Gruppen in `sync.js`, `config.rs` und Mock (gelesen und geschrieben nur mit `var WATCH_NESTED = true;`; die App setzt das Flag noch nicht, dafür fehlt der Instanz-Ordinal)
 - [ ] Instanz-Ordinal pro Widget im Skript
 - [ ] Planner und Snapshot mit logischem Schlüssel `type#n` (Snapshot v2 mit Migration)
 - [ ] Fehlende Widgets anlegen und positionieren (`Action::Add`), angelegte Widgets im Snapshot vermerken
