@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// A plain `major.minor.patch` version. The derived `Ord` compares field by field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -133,6 +134,35 @@ pub fn install_method() -> InstallMethod {
         Ok(exe) => install_method_for(&exe, home.as_deref()),
         Err(_) => InstallMethod::Unknown,
     }
+}
+
+const LATEST_URL: &str = "https://api.github.com/repos/jona1502/kdetaskbarsync/releases/latest";
+
+/// Fetches the latest release JSON by running `curl` (no shell, separate arguments).
+pub fn fetch_latest() -> Result<String, String> {
+    let output = Command::new("curl")
+        .args(["-fsSL", "--proto", "=https", "--max-time", "15"])
+        .args(["-H", "User-Agent: kdetaskbarsync"])
+        .args(["-H", "Accept: application/vnd.github+json"])
+        .arg(LATEST_URL)
+        .output()
+        .map_err(|e| format!("could not run curl: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "curl failed ({}): {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|_| "release response is not valid UTF-8".to_string())
+}
+
+/// Fetches the latest release and returns it only when it is newer than this build.
+pub fn check() -> Result<Option<Release>, String> {
+    let current = current_version().ok_or("running version is not major.minor.patch")?;
+    let release = parse_release(&fetch_latest()?)?;
+    Ok(newer_than(&release, current).then_some(release))
 }
 
 #[cfg(test)]
