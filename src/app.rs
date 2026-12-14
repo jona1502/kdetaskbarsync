@@ -165,7 +165,7 @@ pub fn spawn(
 /// the legacy master (the panel on screen 0).
 fn status_input_for(snapshot: &Snapshot) -> ScriptInput {
     let desired: Desired = snapshot
-        .types()
+        .entries()
         .filter_map(|(ty, entry)| {
             let config = serde_json::from_value::<Config>(entry.canonical.clone()).ok()?;
             Some((ty.to_string(), config))
@@ -316,6 +316,9 @@ impl Persist {
             LoadStatus::Corrupt => eprintln!("kdetaskbarsync: snapshot unreadable, starting empty"),
             LoadStatus::VersionMismatch => {
                 eprintln!("kdetaskbarsync: snapshot has another version, starting empty");
+            }
+            LoadStatus::Migrated => {
+                eprintln!("kdetaskbarsync: snapshot v1 converted in memory (type to type#0)");
             }
             LoadStatus::Loaded | LoadStatus::Missing => {}
         }
@@ -840,7 +843,7 @@ where
         match serde_json::to_value(&new.canonical) {
             Ok(value) => self
                 .snapshot
-                .set_type(widget_type, value, new.members.clone()),
+                .set_entry(widget_type, value, new.members.clone()),
             Err(e) => self.report_error(format!("could not store the snapshot: {e}")),
         }
     }
@@ -876,8 +879,7 @@ where
     fn rebaselined(&mut self, report: Report) -> Res<Report> {
         let outdated = report.results.iter().any(|w| {
             w.status == Status::Master
-                || (w.status == Status::NoBaseline
-                    && self.snapshot.type_entry(&w.widget_type).is_some())
+                || (w.status == Status::NoBaseline && self.snapshot.entry(&w.widget_type).is_some())
         });
         if outdated {
             self.read_status()
@@ -1149,8 +1151,8 @@ mod tests {
         t.sort_unstable();
         let mut y = members(yw);
         y.sort_unstable();
-        snap.set_type(TASKS, value(tasks(&BASE_L)), t);
-        snap.set_type(TRAY, value(tray(&BASE_T)), y);
+        snap.set_entry(TASKS, value(tasks(&BASE_L)), t);
+        snap.set_entry(TRAY, value(tray(&BASE_T)), y);
         snap
     }
 
@@ -1655,10 +1657,7 @@ mod tests {
 
         /// The canonical launchers of the task manager in the worker's snapshot.
         fn canonical_launchers(&self) -> Vec<String> {
-            let entry = self
-                .snapshot()
-                .type_entry(TASKS)
-                .expect("tasks in snapshot");
+            let entry = self.snapshot().entry(TASKS).expect("tasks in snapshot");
             launchers(&serde_json::from_value::<Config>(entry.canonical.clone()).expect("config"))
         }
 
@@ -1689,8 +1688,8 @@ mod tests {
         assert_eq!(out.auto_sync_events(), [true]);
         let last = out.snapshots.last().expect("snapshot saved");
         assert!(!last.pending());
-        assert_eq!(last.type_entry(TASKS).map(|e| e.members.len()), Some(3));
-        assert_eq!(last.type_entry(TRAY).map(|e| e.members.len()), Some(3));
+        assert_eq!(last.entry(TASKS).map(|e| e.members.len()), Some(3));
+        assert_eq!(last.entry(TRAY).map(|e| e.members.len()), Some(3));
         // the first status was read against the legacy master, so it is read again against
         // the new snapshot and that is what the table shows
         assert_eq!(sim.count("status"), 2);
@@ -1733,7 +1732,7 @@ mod tests {
         let mut snapshot = agreed();
         let mut canonical = tasks(&BASE_L);
         set_launchers(&mut canonical, &new);
-        snapshot.set_type(
+        snapshot.set_entry(
             TASKS,
             serde_json::to_value(canonical).expect("serialises"),
             vec![1079, 1104, 1179],
@@ -1792,7 +1791,7 @@ mod tests {
         let saved = steps.rig.snapshots.borrow();
         assert_eq!(saved.len(), 2);
         assert!(saved[0].pending() && !saved[1].pending());
-        assert_eq!(saved[0].type_entry(TASKS), saved[1].type_entry(TASKS));
+        assert_eq!(saved[0].entry(TASKS), saved[1].entry(TASKS));
 
         let events = steps.events();
         assert_eq!(sources(&events), [Some((104, 1))]);

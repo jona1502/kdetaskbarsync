@@ -264,7 +264,7 @@ fn finish(
     let mut members: Vec<u32> = parts.iter().map(|p| p.widget).collect();
     members.sort_unstable();
 
-    let stored = ctx.input.snapshot.type_entry(widget_type);
+    let stored = ctx.input.snapshot.entry(widget_type);
     let unchanged = stored.is_some_and(|e| {
         let mut m = e.members.clone();
         m.sort_unstable();
@@ -360,7 +360,7 @@ fn plan_type(ctx: &Ctx<'_>, t: &str, parts: &[Part<'_>]) -> TypePlan {
 
 /// Mode `Any`: detect which panel changed relative to the snapshot.
 fn plan_any(ctx: &Ctx<'_>, t: &str, parts: &[Part<'_>]) -> TypePlan {
-    let entry = ctx.input.snapshot.type_entry(t);
+    let entry = ctx.input.snapshot.entry(t);
     let base = entry.and_then(|e| serde_json::from_value::<Config>(e.canonical.clone()).ok());
     let (Some(entry), Some(base)) = (entry, base) else {
         return bootstrap(ctx, t, parts);
@@ -762,8 +762,8 @@ mod tests {
         fn agreed(mut self, t: &[&str], y: &[&str], member_panels: &[u32]) -> Env {
             let ids = |f: fn(u32) -> u32| member_panels.iter().map(|p| f(*p)).collect::<Vec<_>>();
             let canon = |c: Config| serde_json::to_value(c).expect("serialises");
-            self.snap.set_type(TASKS, canon(tasks(t)), ids(tw));
-            self.snap.set_type(TRAY, canon(tray(y)), ids(yw));
+            self.snap.set_entry(TASKS, canon(tasks(t)), ids(tw));
+            self.snap.set_entry(TRAY, canon(tray(y)), ids(yw));
             self
         }
 
@@ -889,7 +889,7 @@ mod tests {
     fn corrupt_snapshot_value_means_bootstrap() {
         let mut env = Env::new(three(&BASE_L, &BASE_L, &BASE_L));
         env.snap
-            .set_type(TASKS, serde_json::json!("junk"), vec![tw(179)]);
+            .set_entry(TASKS, serde_json::json!("junk"), vec![tw(179)]);
         let plan = env.run();
         assert_eq!(of(&plan, TASKS).reason, Reason::Adopted);
     }
@@ -1302,7 +1302,7 @@ mod tests {
             w.fp = w.canon.as_ref().map(Canon::fp);
         }
         let mut env = Env::new(r);
-        env.snap.set_type(
+        env.snap.set_entry(
             TASKS,
             serde_json::to_value(tasks(&BASE_L).clone()).expect("serialises"),
             vec![],
@@ -1394,7 +1394,7 @@ mod tests {
             ],
         );
         let mut env = Env::new(r).agreed(&BASE_L, &BASE_T, &[179, 104, 79]);
-        env.snap.set_type(
+        env.snap.set_entry(
             KICK,
             serde_json::to_value(kickoff("start", true)).expect("serialises"),
             vec![3179, 3104, 3079],
@@ -1422,7 +1422,7 @@ mod tests {
             ],
         );
         let mut env = Env::new(r).agreed(&BASE_L, &BASE_T, &[179, 104, 79]);
-        env.snap.set_type(
+        env.snap.set_entry(
             KICK,
             serde_json::to_value(kickoff("start", true)).expect("serialises"),
             vec![3179, 3104, 3079],
