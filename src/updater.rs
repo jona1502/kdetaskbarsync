@@ -6,7 +6,11 @@
 // Wired up in the same series; removed again once `tray_app.rs` uses the module.
 #![allow(dead_code)]
 
-use std::time::Duration;
+use std::io;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::update::Release;
 
@@ -109,6 +113,212 @@ pub fn status_for(
             checked_at,
             ignored: None,
         },
+    }
+}
+
+/// Result of one fetch: the newer release, if any.
+pub type FetchResult = Result<Option<Release>, String>;
+
+/// What the thread starts from (the persisted update settings).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub enabled: bool,
+    pub ignored_tag: Option<String>,
+    /// Unix seconds of the last successful check, 0 = never.
+    pub last_check: u64,
+}
+
+enum Cmd {
+    CheckNow,
+    SetEnabled(bool),
+    SetIgnored(Option<String>),
+    Stop,
+}
+
+type SharedStatus = Arc<Mutex<UpdateStatus>>;
+
+fn lock(status: &SharedStatus) -> MutexGuard<'_, UpdateStatus> {
+    // A plain value: it stays usable when a thread panicked while holding the lock.
+    status.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Handle to the checker thread. Cheap to clone. The thread ends when [`UpdateHandle::stop`]
+/// is called or the last handle is dropped, so it never blocks the app exit.
+#[derive(Clone)]
+pub struct UpdateHandle {
+    tx: Sender<Cmd>,
+    status: SharedStatus,
+}
+
+impl UpdateHandle {
+    /// The latest status. Never blocks for long.
+    pub fn status(&self) -> UpdateStatus {
+        lock(&self.status).clone()
+    }
+
+    /// Asks for an immediate check, also when automatic checks are off. A failure shows up
+    /// as [`UpdateStatus::Failed`]. The thread may be busy with a running fetch for a while.
+    pub fn check_now(&self) {
+        let _ = self.tx.send(Cmd::CheckNow);
+    }
+
+    /// Switches automatic checks on or off.
+    pub fn set_enabled(&self, on: bool) {
+        let _ = self.tx.send(Cmd::SetEnabled(on));
+    }
+
+    /// Sets the release tag to ignore (`None` clears it) and re-evaluates the status.
+    pub fn set_ignored(&self, tag: Option<String>) {
+        let _ = self.tx.send(Cmd::SetIgnored(tag));
+    }
+
+    /// Asks the thread to end. Does not wait: a running fetch is abandoned at process exit.
+    pub fn stop(&self) {
+        let _ = self.tx.send(Cmd::Stop);
+    }
+}
+
+/// Starts the checker with the real fetch (`curl`). `record` is called with the Unix time
+/// after every successful check, on the checker thread: the owner of the state file persists
+/// it there (the checker never writes the state file itself).
+pub fn spawn(
+    settings: Settings,
+    record: impl Fn(u64) + Send + 'static,
+) -> io::Result<UpdateHandle> {
+    spawn_with(settings, Timing::default(), crate::update::check, record)
+}
+
+/// Like [`spawn`] with an injectable fetch and timing.
+pub fn spawn_with(
+    settings: Settings,
+    timing: Timing,
+    fetch: impl FnMut() -> FetchResult + Send + 'static,
+    record: impl Fn(u64) + Send + 'static,
+) -> io::Result<UpdateHandle> {
+    let (tx, rx) = mpsc::channel();
+    let status: SharedStatus = Arc::default();
+    let checker = Checker {
+        timing,
+        enabled: settings.enabled,
+        ignored_tag: settings.ignored_tag,
+        last_check: settings.last_check,
+        fetch,
+        record,
+        status: Arc::clone(&status),
+        last_result: None,
+    };
+    thread::Builder::new()
+        .name("update".into())
+        .spawn(move || checker.run(rx))?;
+    Ok(UpdateHandle { tx, status })
+}
+
+struct Checker<F, R> {
+    timing: Timing,
+    enabled: bool,
+    ignored_tag: Option<String>,
+    last_check: u64,
+    fetch: F,
+    record: R,
+    status: SharedStatus,
+    /// The last successful fetch (time, result), to re-evaluate when the ignored tag changes.
+    last_result: Option<(u64, Option<Release>)>,
+}
+
+impl<F, R> Checker<F, R>
+where
+    F: FnMut() -> FetchResult,
+    R: Fn(u64),
+{
+    fn deadline(&self, after: After) -> Option<Instant> {
+        next_delay(
+            &self.timing,
+            self.enabled,
+            unix_now(),
+            self.last_check,
+            after,
+        )
+        .map(|d| Instant::now() + d)
+    }
+
+    fn run(mut self, rx: Receiver<Cmd>) {
+        let mut deadline = self.deadline(After::Start);
+        loop {
+            let cmd = match deadline {
+                Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                    Ok(cmd) => Some(cmd),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                },
+                // Off: no timer, only commands wake the thread.
+                None => match rx.recv() {
+                    Ok(cmd) => Some(cmd),
+                    Err(_) => return,
+                },
+            };
+            match cmd {
+                None => {
+                    let after = if self.check(false) {
+                        After::Success
+                    } else {
+                        After::Failure
+                    };
+                    deadline = self.deadline(after);
+                }
+                Some(Cmd::CheckNow) => {
+                    // A failed manual check leaves the schedule alone.
+                    if self.check(true) {
+                        deadline = self.deadline(After::Success);
+                    }
+                }
+                Some(Cmd::SetEnabled(on)) => {
+                    if on != self.enabled {
+                        self.enabled = on;
+                        deadline = self.deadline(After::Start);
+                    }
+                }
+                Some(Cmd::SetIgnored(tag)) => self.set_ignored(tag),
+                Some(Cmd::Stop) => return,
+            }
+        }
+    }
+
+    /// One fetch. Returns whether it succeeded.
+    fn check(&mut self, manual: bool) -> bool {
+        match (self.fetch)() {
+            Ok(result) => {
+                let now = unix_now();
+                self.last_check = now;
+                (self.record)(now);
+                *lock(&self.status) = status_for(&result, self.ignored_tag.as_deref(), now);
+                self.last_result = Some((now, result));
+                true
+            }
+            Err(e) => {
+                eprintln!("kdetaskbarsync: update check failed: {e}");
+                if manual {
+                    *lock(&self.status) = UpdateStatus::Failed(e);
+                }
+                false
+            }
+        }
+    }
+
+    fn set_ignored(&mut self, tag: Option<String>) {
+        self.ignored_tag = tag;
+        let mut status = lock(&self.status);
+        // A shown failure stays until the next check.
+        if let Some((at, result)) = &self.last_result
+            && !matches!(*status, UpdateStatus::Failed(_))
+        {
+            *status = status_for(result, self.ignored_tag.as_deref(), *at);
+        }
     }
 }
 
@@ -228,5 +438,166 @@ mod tests {
                 ignored: Some(r)
             }
         );
+    }
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const LONG: Duration = Duration::from_secs(3600);
+
+    fn fast() -> Timing {
+        Timing {
+            first_delay: Duration::from_millis(10),
+            interval: LONG,
+            retry: LONG,
+        }
+    }
+
+    fn settings(enabled: bool, last_check: u64) -> Settings {
+        Settings {
+            enabled,
+            ignored_tag: None,
+            last_check,
+        }
+    }
+
+    fn wait_for(cond: impl Fn() -> bool) -> bool {
+        for _ in 0..400 {
+            if cond() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// A fetch that counts its calls and returns `result`; plus the counter and the
+    /// recorded times.
+    #[allow(clippy::type_complexity)]
+    fn counting(
+        result: FetchResult,
+    ) -> (
+        impl FnMut() -> FetchResult + Send + 'static,
+        Arc<AtomicUsize>,
+        Arc<Mutex<Vec<u64>>>,
+        impl Fn(u64) + Send + 'static,
+    ) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let c = Arc::clone(&calls);
+        let fetch = move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            result.clone()
+        };
+        let rec = {
+            let r = Arc::clone(&recorded);
+            move |t| r.lock().expect("lock").push(t)
+        };
+        (fetch, calls, recorded, rec)
+    }
+
+    #[test]
+    fn automatic_check_runs_and_records_the_time() {
+        let (fetch, calls, recorded, rec) = counting(Ok(Some(release("v0.3.0"))));
+        let h = spawn_with(settings(true, 0), fast(), fetch, rec).expect("spawn");
+        assert!(wait_for(|| matches!(
+            h.status(),
+            UpdateStatus::Available { .. }
+        )));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(recorded.lock().expect("lock").len(), 1);
+        h.stop();
+    }
+
+    #[test]
+    fn disabled_makes_no_fetch() {
+        let (fetch, calls, _, rec) = counting(Ok(None));
+        let h = spawn_with(settings(false, 0), fast(), fetch, rec).expect("spawn");
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(h.status(), UpdateStatus::Unknown);
+        h.stop();
+    }
+
+    #[test]
+    fn recent_last_check_throttles_the_start() {
+        let (fetch, calls, _, rec) = counting(Ok(None));
+        let h = spawn_with(settings(true, unix_now()), fast(), fetch, rec).expect("spawn");
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        h.stop();
+    }
+
+    #[test]
+    fn manual_check_ignores_throttle_and_switch() {
+        let (fetch, calls, recorded, rec) = counting(Ok(None));
+        let h = spawn_with(settings(false, unix_now()), fast(), fetch, rec).expect("spawn");
+        h.check_now();
+        assert!(wait_for(|| matches!(
+            h.status(),
+            UpdateStatus::UpToDate { .. }
+        )));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(recorded.lock().expect("lock").len(), 1);
+        h.stop();
+    }
+
+    #[test]
+    fn automatic_failure_keeps_status_manual_failure_is_stored() {
+        let (fetch, calls, recorded, rec) = counting(Err("offline".into()));
+        let h = spawn_with(settings(true, 0), fast(), fetch, rec).expect("spawn");
+        assert!(wait_for(|| calls.load(Ordering::SeqCst) == 1));
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(h.status(), UpdateStatus::Unknown);
+        h.check_now();
+        assert!(wait_for(
+            || h.status() == UpdateStatus::Failed("offline".into())
+        ));
+        assert!(recorded.lock().expect("lock").is_empty());
+        h.stop();
+    }
+
+    #[test]
+    fn enabling_schedules_a_check_and_ignoring_reevaluates() {
+        let (fetch, _, _, rec) = counting(Ok(Some(release("v0.3.0"))));
+        let h = spawn_with(settings(false, 0), fast(), fetch, rec).expect("spawn");
+        h.set_enabled(true);
+        assert!(wait_for(|| matches!(
+            h.status(),
+            UpdateStatus::Available { .. }
+        )));
+        h.set_ignored(Some("v0.3.0".into()));
+        assert!(wait_for(|| matches!(
+            h.status(),
+            UpdateStatus::UpToDate {
+                ignored: Some(_),
+                ..
+            }
+        )));
+        h.set_ignored(None);
+        assert!(wait_for(|| matches!(
+            h.status(),
+            UpdateStatus::Available { .. }
+        )));
+        h.stop();
+    }
+
+    #[test]
+    fn thread_ends_when_the_last_handle_is_dropped() {
+        struct Guard(Arc<AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let ended = Arc::new(AtomicBool::new(false));
+        let guard = Guard(Arc::clone(&ended));
+        let fetch = move || {
+            let _ = &guard;
+            Ok(None)
+        };
+        let h = spawn_with(settings(false, 0), fast(), fetch, |_| {}).expect("spawn");
+        assert!(!ended.load(Ordering::SeqCst));
+        drop(h);
+        assert!(wait_for(|| ended.load(Ordering::SeqCst)));
     }
 }
