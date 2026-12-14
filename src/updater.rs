@@ -8,6 +8,8 @@
 
 use std::time::Duration;
 
+use crate::update::Release;
+
 /// Waiting times of the checker. Tests shrink them to milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timing {
@@ -66,6 +68,48 @@ pub fn next_delay(
         After::Success => remaining(),
         After::Start => remaining().max(timing.first_delay),
     })
+}
+
+/// What the checker knows, for the UI to read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateStatus {
+    /// No check has finished in this run (or checks are off).
+    #[default]
+    Unknown,
+    /// This build is current, or the newer release is the one the user chose to ignore.
+    UpToDate {
+        /// Unix seconds of the check.
+        checked_at: u64,
+        /// The newer release the user ignored, kept so a manual check can still show it.
+        ignored: Option<Release>,
+    },
+    /// A newer release exists.
+    Available { release: Release, checked_at: u64 },
+    /// The last manual check failed (automatic failures are only logged).
+    Failed(String),
+}
+
+/// Turns a fetch result into a status: a release whose tag equals `ignored_tag` counts as up
+/// to date for display but is kept in `ignored`.
+pub fn status_for(
+    result: &Option<Release>,
+    ignored_tag: Option<&str>,
+    checked_at: u64,
+) -> UpdateStatus {
+    match result {
+        Some(release) if ignored_tag == Some(release.tag.as_str()) => UpdateStatus::UpToDate {
+            checked_at,
+            ignored: Some(release.clone()),
+        },
+        Some(release) => UpdateStatus::Available {
+            release: release.clone(),
+            checked_at,
+        },
+        None => UpdateStatus::UpToDate {
+            checked_at,
+            ignored: None,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -139,6 +183,50 @@ mod tests {
         assert_eq!(
             delay(true, now, now + 50 * DAY, After::Start),
             Some(Duration::from_secs(DAY))
+        );
+    }
+
+    fn release(tag: &str) -> Release {
+        Release {
+            tag: tag.into(),
+            version: crate::update::parse_version(tag).expect("valid tag"),
+            url: "https://github.com/jona1502/kdetaskbarsync/releases/tag/x".into(),
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn no_release_is_up_to_date() {
+        assert_eq!(
+            status_for(&None, None, 5),
+            UpdateStatus::UpToDate {
+                checked_at: 5,
+                ignored: None
+            }
+        );
+    }
+
+    #[test]
+    fn newer_release_is_available() {
+        let r = release("v0.3.0");
+        assert_eq!(
+            status_for(&Some(r.clone()), Some("v0.2.5"), 5),
+            UpdateStatus::Available {
+                release: r,
+                checked_at: 5
+            }
+        );
+    }
+
+    #[test]
+    fn ignored_release_counts_as_up_to_date_but_is_kept() {
+        let r = release("v0.3.0");
+        assert_eq!(
+            status_for(&Some(r.clone()), Some("v0.3.0"), 5),
+            UpdateStatus::UpToDate {
+                checked_at: 5,
+                ignored: Some(r)
+            }
         );
     }
 }
