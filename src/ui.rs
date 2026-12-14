@@ -41,6 +41,17 @@ pub struct RowView {
     pub launcher: CellState,
 }
 
+/// Update banner and status line of the window. Empty strings hide the element.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateView {
+    /// Headline of the banner; the banner is hidden when empty.
+    pub banner_title: String,
+    /// How to install the update.
+    pub banner_hint: String,
+    /// Result of the last check, e.g. "Aktuell (v0.2.0)".
+    pub status: String,
+}
+
 /// Everything the window displays. Sent as a whole on every update.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ViewState {
