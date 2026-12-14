@@ -486,4 +486,121 @@ assert.strictEqual(find(r, 20, TRAY).status, "differs");
 assert.strictEqual(find(r, 30, TRAY).status, "missing");
 assert.strictEqual(find(r, 30, TRAY).instance, 0);
 
+// ---- ADD: create missing widgets of whitelisted types ----
+const PAGER = "org.kde.plasma.pager", CLOCK = "org.kde.plasma.digitalclock";
+// the real shape of a systemmonitor: textonly faces with JSON string sensors; the GPU has a nested FaceGrid whose chartFace clobbers the top-level one
+const sysmon = (id, title, groups = {}) => ({ id, type: SM, config: {}, rootKeys: { CurrentPreset: SM, popupWidth: "500" },
+    groups: Object.assign({ Appearance: { keys: { chartFace: "org.kde.ksysguard.textonly", title } },
+        Sensors: { keys: { highPrioritySensorIds: '["' + title + '/a","' + title + '/b"]', totalSensors: '["' + title + '/a"]' } },
+        SensorColors: { keys: { [title + "/a"]: "61,174,233" } }, ConfigDialog: { keys: { DialogWidth: "800" } } }, groups) });
+const gpuGrid = { FaceGrid: { groups: { Appearance: { keys: { chartFace: "org.kde.ksysguard.linechart" } }, Sensors: { keys: { highPrioritySensorIds: '["gpu/fan1"]' } } } } };
+const addWorld = () => ({ version: "x", panels: [
+    { id: 10, screen: 0, widgets: [{ id: 11, type: ICON, config: {} }, sysmon(12, "CPU"), sysmon(13, "GPU", gpuGrid), sysmon(14, "RAM"), { id: 15, type: TRAY, config: {} }] },
+    { id: 20, screen: 1, widgets: [{ id: 21, type: KICK, config: {} }, { id: 22, type: ICON, config: {} }, { id: 23, type: TRAY, config: {} }] },
+    { id: 30, screen: 2, widgets: [{ id: 31, type: ICON, config: {} }, { id: 32, type: TRAY, config: {} }] },
+    { id: 40, screen: 0, widgets: [{ id: 41, type: CLOCK, config: {} }] } ] });   // 40: no task manager
+const DA = {};
+for (const x of run(addWorld(), MODE("status") + "\n" + NESTED + "\nvar DESIRED = {};").result.results) if (x.panel === 10 && x.type === SM) DA[x.type + "#" + x.instance] = x.config;
+const DAS = "var DESIRED = " + JSON.stringify(DA) + ";";
+const addReq = (panels, from = 10) => panels.flatMap(panel => [0, 1, 2].map(n => ({ panel, type: SM, instance: n, key: SM + "#" + n, from })));
+const SYNC = (list, extra = "") => MODE("sync") + "\n" + NESTED + "\n" + DAS + "\nvar ADD = " + JSON.stringify(list) + ";\n" + extra;
+const smOf = (res, panel) => res.results.filter(x => x.panel === panel && x.type === SM);
+
+// status lists the three logical keys as missing, and never adds, also not with an ADD line
+r = run(addWorld(), MODE("status") + "\n" + NESTED + "\n" + DAS).result;
+assert.deepStrictEqual(smOf(r, 20).map(x => [x.status, x.instance, x.widget]), [["missing", 0, null], ["missing", 1, null], ["missing", 2, null]]);
+const noAdd = run(addWorld(), MODE("status") + "\n" + NESTED + "\n" + DAS + "\nvar ADD = " + JSON.stringify(addReq([20])) + ";");
+assert.strictEqual(noAdd.added.length, 0, "ADD is for sync only");
+assert.strictEqual(noAdd.result.added, undefined);
+
+// one sync adds all three on both task manager panels: right behind the task manager (the model's predecessor), CPU/GPU/RAM, before the tray
+s = run(addWorld(), SYNC(addReq([20, 30]), "var TARGETS = [20, 30];"));
+assert.deepStrictEqual(s.result.errors, []);
+assert.deepStrictEqual(s.added, [42, 43, 44, 45, 46, 47]);
+assert.deepStrictEqual(s.result.added.map(x => [x.panel, x.key, x.widget, x.positioned, x.verifiedInSync, x.error]), [
+    [20, SM + "#0", 42, "anchor", true, undefined], [20, SM + "#1", 43, "anchor", true, undefined], [20, SM + "#2", 44, "anchor", true, undefined],
+    [30, SM + "#0", 45, "anchor", true, undefined], [30, SM + "#1", 46, "anchor", true, undefined], [30, SM + "#2", 47, "anchor", true, undefined]]);
+assert.deepStrictEqual(s.result.added.filter(x => x.panel === 20).map(x => x.index), [2, 3, 4]);
+assert.deepStrictEqual(s.layouts[20], [21, 22, 42, 43, 44, 23], "kickoff, task manager, CPU, GPU, RAM, tray");
+assert.deepStrictEqual(s.layouts[30], [31, 45, 46, 47, 32]);
+assert.deepStrictEqual(s.layouts[10], [11, 12, 13, 14, 15], "the model panel is untouched");
+assert.deepStrictEqual(s.layouts[40], [41]);
+assert.ok(!s.writes.some(x => x.id < 42), "only the new widgets are written");
+// the nested chartFace gotcha: the GPU needs a repair round, the others none
+assert.deepStrictEqual(s.result.added.map(x => x.repairedKeys), [undefined, ["Appearance|chartFace"], undefined, undefined, ["Appearance|chartFace"], undefined]);
+// configs equal DESIRED: the JSON strings are untouched, skipped parts (preset, popup size, dialog state) were not copied, the default face is replaced
+for (const [id, title] of [[42, "CPU"], [43, "GPU"], [44, "RAM"], [45, "CPU"], [46, "GPU"], [47, "RAM"]]) {
+    const t = s.trees[id];
+    assert.strictEqual(t.groups.Appearance.keys.chartFace, "org.kde.ksysguard.textonly", "widget " + id);
+    assert.strictEqual(t.groups.Appearance.keys.title, title);
+    assert.strictEqual(t.groups.Sensors.keys.highPrioritySensorIds, '["' + title + '/a","' + title + '/b"]');
+    assert.strictEqual(t.groups.SensorColors.keys[title + "/a"], "61,174,233");
+    assert.strictEqual(t.keys.CurrentPreset, SM, "the fresh widget's own preset marker stays");
+    assert.strictEqual(t.keys.popupWidth, undefined);
+    assert.strictEqual(t.groups.ConfigDialog, undefined);
+}
+assert.strictEqual(s.trees[43].groups.FaceGrid.groups.Appearance.keys.chartFace, "org.kde.ksysguard.linechart", "the nested group is kept");
+// the per-widget part of the same run already sees the new widgets as in-sync instances 0/1/2 (nothing left to write)
+assert.deepStrictEqual(smOf(s.result, 20).map(x => [x.widget, x.instance, x.status, x.changedKeys.length]), [[42, 0, "in_sync", 0], [43, 1, "in_sync", 0], [44, 2, "in_sync", 0]]);
+assert.ok(smOf(s.result, 20).concat(smOf(s.result, 30)).every(x => x.status === "in_sync"));
+// a second status of the end state: everything in sync, ordinals 0/1/2, nothing missing; and the same ADD again creates nothing
+r = run(s.final, MODE("status") + "\n" + NESTED + "\n" + DAS).result;
+assert.ok(r.results.filter(x => x.type === SM && x.panel !== 40).every(x => x.status === "in_sync" && x.fp));
+assert.deepStrictEqual(smOf(r, 30).map(x => x.instance), [0, 1, 2]);
+assert.deepStrictEqual(r.results.filter(x => x.status === "missing" && x.panel !== 40), []);
+const again = run(s.final, SYNC(addReq([20, 30]), "var TARGETS = [20, 30];"));
+assert.deepStrictEqual(again.added, []);
+assert.strictEqual(again.writes.length, 0);
+assert.ok(again.result.added.every(x => x.widget === null && /ordinal mismatch/.test(x.error)), "ordinals must be consecutive: nothing is added twice");
+
+// nothing is added where it must not be: no task manager, not targeted, a type that is not allowed, a key without desired config, a screen -1 panel
+const bad = addWorld();
+bad.panels.push({ id: 50, screen: -1, widgets: [{ id: 51, type: ICON, config: {} }] });
+bad.panels[1].widgets.push({ id: 24, type: PAGER, config: {} });
+const refused = [
+    { panel: 40, type: SM, instance: 0, key: SM + "#0", from: 10 },
+    { panel: 20, type: KICK, instance: 0, key: KICK + "#0", from: 10 },
+    { panel: 20, type: ICON, instance: 1, key: ICON + "#1", from: 10 },
+    { panel: 20, type: SM, instance: 5, key: SM + "#5", from: 10 },
+    { panel: 20, type: SM, instance: 0, key: SM + "#1", from: 10 },
+    { panel: 50, type: SM, instance: 0, key: SM + "#0", from: 10 },
+    { panel: 99, type: SM, instance: 0, key: SM + "#0", from: 10 },
+    { panel: 30, type: SM, instance: 0, key: SM + "#0", from: 10 },
+    null];
+p = run(bad, SYNC(refused, "var TARGETS = [20, 40, 50];"));
+assert.deepStrictEqual(p.added, [], "no widget was created");
+assert.deepStrictEqual(p.result.added.map(x => x.widget), refused.map(() => null));
+assert.deepStrictEqual(p.result.added.map(x => x.error), ["panel has no task manager", "type is not allowed to be added: " + KICK, "type is not allowed to be added: " + ICON,
+    "no desired config for " + SM + "#5", "key does not match type and instance", "panel is not on a screen", "no such panel", "panel is not targeted", "malformed entry"]);
+assert.strictEqual(p.writes.length, 0);
+// a missing key of a not allowed type stays missing in the normal run: the status reports it, the sync never creates it
+const kd = { [KICK + "#0"]: { keys: ["x"], vals: { x: { list: false, set: false, v: "1" } } } };
+bad.panels[0].widgets.push({ id: 16, type: KICK, config: { x: "1" } });
+p = run(bad, MODE("sync") + "\nvar DESIRED = " + JSON.stringify(kd) + ";\nvar ADD = [];");
+assert.deepStrictEqual(p.added, []);
+assert.ok(p.result.results.some(x => x.panel === 30 && x.type === KICK && x.status === "missing"));
+
+// an add that throws creates nothing and does not stop the others
+const failing = addWorld();
+failing.panels[1].failAdd = "boom";
+p = run(failing, SYNC(addReq([20, 30]), "var TARGETS = [20, 30];"));
+assert.deepStrictEqual(p.result.added.filter(x => x.panel === 20).map(x => [x.widget, x.error]), [[null, "addWidget failed: Error: boom"],
+    [null, "instance ordinal mismatch: the panel has 0 widget(s) of the type"], [null, "instance ordinal mismatch: the panel has 0 widget(s) of the type"]], "later instances of the panel are refused");
+assert.deepStrictEqual(p.result.added.filter(x => x.panel === 30).map(x => x.error), [undefined, undefined, undefined]);
+assert.deepStrictEqual(p.layouts[20], [21, 22, 23]);
+assert.deepStrictEqual(p.layouts[30], [31, 42, 43, 44, 32]);
+
+// position fallback: the model's predecessor (a pager) does not exist on the target: right behind the task manager; a partial panel gets only the missing ones
+const pagerWorld = addWorld();
+pagerWorld.panels[0].widgets.splice(1, 0, { id: 17, type: PAGER, config: {} });
+pagerWorld.panels[1].widgets.splice(1, 0, sysmon(25, "other"));   // panel 20 already has instance 0 behind kickoff, before its task manager
+p = run(pagerWorld, SYNC(addReq([30]).concat(addReq([20]).slice(1)), "var TARGETS = [20, 30];"));
+assert.deepStrictEqual(p.result.added.map(x => x.error), [undefined, undefined, undefined, undefined, undefined]);
+assert.deepStrictEqual(p.result.added.map(x => x.positioned), ["taskmanager", "anchor", "anchor", "anchor", "anchor"]);
+assert.deepStrictEqual(p.layouts[30], [31, 42, 43, 44, 32], "behind the task manager");
+// panel 20: [kickoff, sm(25), icontasks, tray]; #1 has the model's #0 before it, which is 25 (instance 0) here, and #2 is behind the new #1
+assert.deepStrictEqual(p.layouts[20], [21, 25, 45, 46, 22, 23]);
+assert.deepStrictEqual(p.added, [42, 43, 44, 45, 46], "the existing widget 25 is not an add; the normal run writes it to its instance baseline");
+assert.strictEqual(p.trees[25].groups.Appearance.keys.title, "CPU");
+
 console.log("mock_selftest: ok");

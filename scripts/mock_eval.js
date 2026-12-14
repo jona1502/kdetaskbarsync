@@ -11,7 +11,7 @@
 // Prints the script's single JSON line; --dump also prints each widget's final config to stderr.
 // SYNC_JS=<file> runs another version of the script (e.g. `git show origin/main:src/sync.js`).
 // Also usable as a module: run(scenario, prelude) -> { result, store, trees, writes, layouts, added }  (see mock_selftest.js);
-// layouts: panel id -> widget ids in layout order, added: ids created by addWidget.
+// layouts: panel id -> widget ids in layout order, added: ids created by addWidget, final: the end state as a scenario (feed it to run() again).
 "use strict";
 const fs = require("fs"), path = require("path"), vm = require("vm");
 
@@ -95,7 +95,11 @@ function run(scenario, prelude) {
     vm.runInNewContext(prelude + "\n" + src, sandbox);
     const layouts = {};
     for (const p of panelObjs) layouts[p.id] = p.widgets().filter(w => w.index >= 0).sort((a, b) => a.index - b.index).map(w => w.id);
-    return { result: JSON.parse(out), raw: out, store: JSON.parse(JSON.stringify(store)), trees: JSON.parse(JSON.stringify(trees)), writes: JSON.parse(JSON.stringify(writes)), layouts, added };   // cloned: arrays written by the script live in another realm
+    const final = { version: scenario.version || "mock", panels: panelObjs.map(p => ({ id: p.id, screen: p.screen, widgets: p.widgets().sort((a, b) => (a.index < 0) - (b.index < 0) || a.index - b.index || a.id - b.id).map(w => {
+        const groups = Object.assign({}, trees[w.id].groups); delete groups.General;
+        return JSON.parse(JSON.stringify({ id: w.id, type: w.type, index: w.index, config: store[w.id], rootKeys: trees[w.id].keys, groups }));
+    }) })) };
+    return { result: JSON.parse(out), raw: out, store: JSON.parse(JSON.stringify(store)), trees: JSON.parse(JSON.stringify(trees)), writes: JSON.parse(JSON.stringify(writes)), layouts, added, final };   // cloned: arrays written by the script live in another realm
 }
 module.exports = { run };
 
