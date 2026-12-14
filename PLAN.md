@@ -201,7 +201,7 @@ Tasks:
 - [x] Update-Felder in `state.rs`
 - [x] Update-Thread mit manuellem Auslöser
 - [x] UI: Tray-Eintrag, Banner, Schalter „Auf Updates prüfen“
-- [ ] Desktop-Benachrichtigung (einmal pro Version)
+- [x] Desktop-Benachrichtigung (einmal pro Version)
 - [ ] Doku
 - [ ] Optional: Release-Binary und Selbst-Update
 
