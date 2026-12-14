@@ -217,7 +217,6 @@ impl Snapshot {
 
     /// Records widgets the sync created for `key`: they become members and are remembered in
     /// `created`. Returns false (and records nothing) if the key has no entry yet.
-    #[allow(dead_code)] // TEMP: used by the worker in a later commit
     pub fn record_created(&mut self, key: &str, ids: &[u32]) -> bool {
         let Some(entry) = self.keys.get_mut(key) else {
             return false;

@@ -13,8 +13,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{Config, Desired};
-use crate::planner::{self, Action, Input, Plan, Reason, SETTLE, Source, TypePlan, key_name};
-use crate::plasma::{Plasma, PlasmaApi, PlasmaError, Report, ScriptInput, Status};
+use crate::planner::{self, Action, Add, Input, Plan, Reason, SETTLE, Source, TypePlan, key_name};
+use crate::plasma::{AddRequest, Plasma, PlasmaApi, PlasmaError, Report, ScriptInput, Status};
 use crate::snapshot::{LoadStatus, Snapshot};
 use crate::state::{SourceMode, State};
 use crate::watcher;
@@ -264,13 +264,20 @@ fn seen_in(report: &Report) -> HashMap<u32, String> {
         .collect()
 }
 
+/// What `add_tried` remembers of an add: the fingerprint of the config it creates the widget for.
+fn add_stamp(add: &Add) -> String {
+    add.desired.canon().fp()
+}
+
 /// True if the plan for this type writes to Plasma.
 fn writes(tp: &TypePlan) -> bool {
     matches!(tp.action, Action::Sync(_) | Action::Bootstrap(_))
 }
 
-/// One script call for all syncing types: merged desired states, CAS fingerprints and panels.
-fn script_input(syncing: &[&TypePlan]) -> ScriptInput {
+/// One script call for all syncing types: merged desired states, CAS fingerprints and panels,
+/// plus the widgets to create (their config is the desired state of their key, their panel is
+/// a target).
+fn script_input(syncing: &[&TypePlan], adds: &[&Add]) -> ScriptInput {
     let mut desired = Desired::new();
     let mut expect = BTreeMap::new();
     let mut panels = BTreeSet::new();
@@ -281,11 +288,27 @@ fn script_input(syncing: &[&TypePlan]) -> ScriptInput {
             panels.extend(sync.target_panels.iter().copied());
         }
     }
+    for add in adds {
+        desired
+            .entry(add.key.clone())
+            .or_insert_with(|| add.desired.clone());
+        panels.insert(add.panel);
+    }
     ScriptInput {
         desired: Some(desired),
         expect: Some(expect),
         targets: Some(panels.into_iter().collect()),
-        add: None,
+        add: (!adds.is_empty()).then(|| {
+            adds.iter()
+                .map(|a| AddRequest {
+                    panel: a.panel,
+                    widget_type: a.widget_type.clone(),
+                    instance: a.instance,
+                    key: a.key.clone(),
+                    from: a.reference,
+                })
+                .collect()
+        }),
     }
 }
 
@@ -428,6 +451,10 @@ struct Worker<P, C> {
     sources: HashMap<String, VecDeque<(Instant, u32)>>,
     /// Widget types whose auto-sync stopped because the source kept alternating.
     halted: HashSet<String>,
+    /// (panel, logical key) of every widget creation tried in this run, with the fingerprint
+    /// of the config it was tried for. Such an add is not repeated until that config changes
+    /// (or "sync now"), so a creation that fails or never shows up cannot loop.
+    add_tried: HashMap<(u32, String), String>,
     emit: Box<dyn Fn(AppEvent)>,
     timing: Timing,
     /// Index into the backoff table; reset by every successful call.
@@ -468,6 +495,7 @@ where
             trace: Trace::default(),
             sources: HashMap::new(),
             halted: HashSet::new(),
+            add_tried: HashMap::new(),
             emit: Box::new(emit),
             timing,
             attempt: 0,
@@ -561,6 +589,7 @@ where
                 self.stuck_syncs = 0;
                 self.halted.clear();
                 self.sources.clear();
+                self.add_tried.clear();
                 self.check(true)
             }
             Msg::SetAutoSync(on) => {
@@ -754,10 +783,19 @@ where
                 syncing.push(tp);
             }
         }
-        if syncing.is_empty() {
+        let adds = self.allowed_adds(&plan, &stopped);
+        if syncing.is_empty() && adds.is_empty() {
+            // a new key of a type that is created on the other panels: look again against
+            // the stored key, only then the report lists the panels that lack it
+            let new_add_key = plan.types.iter().any(|tp| {
+                tp.model.is_some()
+                    && tp.new_snapshot.is_some()
+                    && self.snapshot.entry(&tp.key).is_none()
+                    && !stopped.contains(tp.key.as_str())
+            });
             self.commit(&plan, &stopped);
             self.stuck_syncs = 0;
-            if legacy && self.snapshot.entries().next().is_some() {
+            if (legacy && self.snapshot.entries().next().is_some()) || new_add_key {
                 return Ok(Cycle::Again);
             }
             let report = self.rebaselined(report)?;
@@ -772,9 +810,17 @@ where
 
         // Write-ahead: the snapshot already says what the panels are about to look like and
         // that this is not verified yet. A crash in between is then a recovery, not a conflict.
+        // The keys that get new widgets are part of it.
+        let writing: Vec<&TypePlan> = plan
+            .types
+            .iter()
+            .filter(|tp| {
+                syncing.iter().any(|s| s.key == tp.key) || adds.iter().any(|a| a.key == tp.key)
+            })
+            .collect();
         let backup = self.snapshot.clone();
         let mut write_ahead = false;
-        for tp in &syncing {
+        for tp in &writing {
             if let Some(new) = &tp.new_snapshot {
                 self.store_type(&tp.key, new);
                 write_ahead = true;
@@ -785,7 +831,12 @@ where
             self.persist_snapshot();
         }
 
-        let input = script_input(&syncing);
+        let input = script_input(&syncing, &adds);
+        // Tried before the call: whatever happens to it, it is not repeated on its own.
+        for add in &adds {
+            self.add_tried
+                .insert((add.panel, add.key.clone()), add_stamp(add));
+        }
         let done = self.call(|p| p.sync_with(&input))?;
         self.trace.mark("sync");
         self.last_sync = Some(SystemTime::now());
@@ -795,26 +846,40 @@ where
                 self.recently_written.insert(id, written);
             }
         }
+        // Remember what was created at once: the later removal depends on it.
+        let created: Vec<(String, u32)> = done
+            .added
+            .iter()
+            .filter_map(|a| Some((a.key.clone(), a.widget?)))
+            .collect();
+        for (_, id) in &created {
+            self.recently_written.insert(*id, written);
+        }
+        self.record_created(&created);
         if let Some(first) = done.errors.first() {
             self.report_error(format!("sync: {first}"));
         }
+        self.report_add_errors(&done);
         if done.results.iter().any(|w| w.stale) {
             // The user touched a widget between status and write: forget the write-ahead, the
             // next round plans from what is there now.
             self.snapshot = backup;
+            self.record_created(&created);
             self.persist_snapshot();
             return Ok(Cycle::Stale);
         }
 
         let after = self.read_status()?;
         self.trace.mark("verify");
-        let synced: HashSet<&str> = syncing.iter().map(|tp| tp.key.as_str()).collect();
+        self.report_missing_adds(&adds, &done, &after);
+        let synced: HashSet<&str> = writing.iter().map(|tp| tp.key.as_str()).collect();
         let converged = !after.results.iter().any(|w| {
             synced.contains(w.logical_key().as_str())
                 && (w.needs_sync() || w.status == Status::Error)
         });
         if converged {
             self.commit(&plan, &stopped);
+            self.record_created(&created); // the commit stores the planned members
             self.stuck_syncs = 0;
         } else {
             self.stuck_syncs += 1;
@@ -828,6 +893,87 @@ where
         let after = self.rebaselined(after)?;
         self.emit_status(after);
         Ok(Cycle::Done)
+    }
+
+    /// The adds of the plan that may run now: not for a stopped or halted key, not one that was
+    /// already tried for the same config. A refused add also cuts off the later instances of
+    /// its panel and type (their ordinals would be wrong).
+    fn allowed_adds<'p>(&self, plan: &'p Plan, stopped: &HashSet<&str>) -> Vec<&'p Add> {
+        let mut cut: HashSet<(u32, &str)> = HashSet::new();
+        let mut out = Vec::new();
+        for add in &plan.adds {
+            let group = (add.panel, add.widget_type.as_str());
+            let tried = self.add_tried.get(&(add.panel, add.key.clone()));
+            let refused = stopped.contains(add.key.as_str())
+                || self.halted.contains(&add.key)
+                || tried.is_some_and(|stamp| *stamp == add_stamp(add));
+            if cut.contains(&group) || refused {
+                cut.insert(group);
+            } else {
+                out.push(add);
+            }
+        }
+        out
+    }
+
+    /// Records widgets the sync created in the snapshot (as members and in `created`).
+    fn record_created(&mut self, created: &[(String, u32)]) {
+        if created.is_empty() {
+            return;
+        }
+        let mut by_key: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+        for (key, id) in created {
+            by_key.entry(key.as_str()).or_default().push(*id);
+        }
+        for (key, ids) in by_key {
+            if !self.snapshot.record_created(key, &ids) {
+                self.report_error(format!(
+                    "created widget(s) {ids:?} for {key} could not be recorded in the snapshot"
+                ));
+            }
+        }
+        self.persist_snapshot();
+    }
+
+    /// Reports every add the script refused or that failed after the widget was created.
+    fn report_add_errors(&mut self, done: &Report) {
+        for a in &done.added {
+            let name = key_name(&a.key);
+            if let Some(e) = &a.error {
+                let id = a
+                    .widget
+                    .map_or(String::new(), |id| format!(" (Widget {id} wurde angelegt)"));
+                self.report_error(format!(
+                    "Widget anlegen fehlgeschlagen: {name} auf Panel {}{id}: {e}",
+                    a.panel
+                ));
+            } else if a.positioned.as_deref() == Some("end") {
+                self.report_error(format!(
+                    "{name} auf Panel {} konnte nicht positioniert werden und steht am Ende",
+                    a.panel
+                ));
+            }
+        }
+    }
+
+    /// An add that was reported as done but whose widget is not in the next status.
+    fn report_missing_adds(&mut self, adds: &[&Add], done: &Report, after: &Report) {
+        for add in adds {
+            let failed = done
+                .added
+                .iter()
+                .any(|a| a.panel == add.panel && a.key == add.key && a.error.is_some());
+            let visible = after.results.iter().any(|w| {
+                w.panel == add.panel && w.status != Status::Missing && w.logical_key() == add.key
+            });
+            if !failed && !visible {
+                self.report_error(format!(
+                    "Widget {} auf Panel {} wurde angelegt, erscheint aber nicht im Status",
+                    key_name(&add.key),
+                    add.panel
+                ));
+            }
+        }
     }
 
     /// Records the source of a planned user change and stops the type if it keeps alternating
@@ -1048,7 +1194,7 @@ where
 mod tests {
     use super::*;
     use crate::config::{Entry, Value};
-    use crate::plasma::{FpEntry, FpReport, Master, Mode, Primary, WidgetResult};
+    use crate::plasma::{Added, FpEntry, FpReport, Master, Mode, Primary, WidgetResult};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
@@ -1216,11 +1362,79 @@ mod tests {
         /// The user edits something right before the next sync call looks at the widgets
         /// (the closure, and whether it stays armed for later calls).
         race: Option<Race>,
+        /// Creations asked for by sync calls: (panel, key, new widget id).
+        created: Vec<(u32, String, u32)>,
+        /// Every creation fails with an error and no widget.
+        add_fails: bool,
+        /// A creation reports success and a widget id, but no widget ever shows up.
+        add_ghosts: bool,
     }
 
     impl Sim {
         fn count(&self, what: &str) -> usize {
             self.log.iter().filter(|l| **l == what).count()
+        }
+
+        /// What the script does for one `ADD` entry: refuses what it must refuse, otherwise
+        /// creates the widget with the desired config (or fakes it, see `add_ghosts`).
+        fn create(&mut self, req: &AddRequest, desired: &Desired) -> Added {
+            let mut out = Added {
+                panel: req.panel,
+                key: req.key.clone(),
+                widget: None,
+                index: None,
+                positioned: None,
+                repaired_keys: None,
+                verified_in_sync: None,
+                error: None,
+            };
+            let on_panel = |w: &&FakeWidget| w.panel == req.panel;
+            let screen = self.widgets.iter().find(on_panel).map(|w| w.screen);
+            let has_bar = self
+                .widgets
+                .iter()
+                .filter(on_panel)
+                .any(|w| crate::plasma::TASKBAR_TYPES.contains(&w.ty));
+            let have = self
+                .widgets
+                .iter()
+                .filter(on_panel)
+                .filter(|w| w.ty == req.widget_type)
+                .count();
+            let refusal = if req.widget_type != SM {
+                Some("type is not allowed to be added")
+            } else if !screen.is_some_and(|s| s >= 0) || !has_bar {
+                Some("panel has no task manager")
+            } else if usize::try_from(req.instance) != Ok(have) {
+                Some("instance ordinal mismatch")
+            } else if !desired.contains_key(&req.key) {
+                Some("no desired config")
+            } else {
+                None
+            };
+            if let Some(why) = refusal {
+                out.error = Some(why.into());
+            } else if self.add_fails {
+                out.error = Some("addWidget failed: boom".into());
+            } else {
+                let id = 9000 + u32::try_from(self.created.len()).unwrap_or(0);
+                if !self.add_ghosts {
+                    self.widgets.push(FakeWidget {
+                        panel: req.panel,
+                        screen: screen.unwrap_or(0),
+                        ty: SM,
+                        instance: req.instance,
+                        widget: id,
+                        config: desired[&req.key].clone(),
+                    });
+                }
+                self.created.push((req.panel, req.key.clone(), id));
+                out.widget = Some(id);
+                out.index = Some(3);
+                out.positioned = Some("anchor".into());
+                out.verified_in_sync = Some(true);
+            }
+            out
         }
     }
 
@@ -1285,6 +1499,31 @@ mod tests {
         /// Logical key `type#n`.
         fn key(&self) -> String {
             format!("{}#{}", self.ty, self.instance)
+        }
+    }
+
+    /// The result for a logical key that a panel lacks.
+    fn missing_result(panel: u32, screen: i32, key: &str) -> WidgetResult {
+        let (ty, instance) = crate::plasma::split_logical_key(key);
+        WidgetResult {
+            panel,
+            screen,
+            widget_type: ty.to_string(),
+            widget: None,
+            instance: Some(instance),
+            status: Status::Missing,
+            changed_keys: vec![],
+            diff_keys: None,
+            verified_in_sync: None,
+            reorder_only_keys: None,
+            unresolved_keys: None,
+            repaired_keys: None,
+            error: None,
+            config: None,
+            canon: None,
+            fp: None,
+            stale: false,
+            not_targeted: false,
         }
     }
 
@@ -1399,6 +1638,27 @@ mod tests {
                 };
                 results.push(result_of(w, status));
             }
+            // like the script: a logical key of DESIRED that a panel lacks is "missing" there
+            if let Some(desired) = &input.desired {
+                let panels: BTreeSet<(i32, u32)> = sim
+                    .widgets
+                    .iter()
+                    .filter(|w| w.screen >= 0)
+                    .map(|w| (w.screen, w.panel))
+                    .collect();
+                for (screen, panel) in panels {
+                    for key in desired.keys() {
+                        let (ty, n) = crate::plasma::split_logical_key(key);
+                        let there = sim
+                            .widgets
+                            .iter()
+                            .any(|w| w.panel == panel && w.ty == ty && w.instance == n);
+                        if !there {
+                            results.push(missing_result(panel, screen, key));
+                        }
+                    }
+                }
+            }
             Ok(report_of(Mode::Status, results))
         }
 
@@ -1422,6 +1682,10 @@ mod tests {
                 f(&mut sim.widgets);
             }
             let desired = input.desired.clone().unwrap_or_default();
+            let mut added = Vec::new();
+            for req in input.add.iter().flatten() {
+                added.push(sim.create(req, &desired));
+            }
             let mut results = Vec::new();
             for w in sim.widgets.iter_mut().filter(|w| w.screen >= 0) {
                 let Some(want) = desired.get(&w.key()) else {
@@ -1452,7 +1716,9 @@ mod tests {
                 }
                 results.push(r);
             }
-            Ok(report_of(Mode::Sync, results))
+            let mut report = report_of(Mode::Sync, results);
+            report.added = added;
+            Ok(report)
         }
     }
 
@@ -2666,6 +2932,237 @@ mod tests {
             sim.count("status") > before,
             "the changed ordinals trigger a check"
         );
+    }
+
+    // ---- creating missing widgets ----
+
+    /// A top bar: on screen 3, a tray but no task manager.
+    const TOP_BAR: u32 = 90;
+
+    /// The systemmonitors exist on the primary panel only; 104 and 79 have a task manager,
+    /// the top bar has none.
+    fn add_world() -> Vec<FakeWidget> {
+        let mut widgets = world();
+        widgets.retain(|w| w.panel == PRIMARY || w.ty == TASKS || w.ty == TRAY);
+        widgets.extend(
+            sm_world()
+                .into_iter()
+                .filter(|w| w.panel == PRIMARY && w.ty == SM),
+        );
+        widgets.push(FakeWidget {
+            panel: TOP_BAR,
+            screen: 3,
+            ty: TRAY,
+            instance: 0,
+            widget: yw(TOP_BAR),
+            config: tray(&BASE_T),
+        });
+        widgets
+    }
+
+    /// `sm_agreed()` with the monitors known on the primary panel only.
+    fn add_agreed() -> Snapshot {
+        let mut snap = agreed();
+        for (n, title) in (0u32..).zip(TITLES) {
+            let value = serde_json::to_value(sm_cfg(title)).expect("serialises");
+            snap.set_entry(&sm_k(n), value, vec![smw(PRIMARY, n)]);
+        }
+        snap
+    }
+
+    fn add_opts() -> Opts {
+        let mut opts = Opts::new(true);
+        opts.snapshot = add_agreed();
+        opts
+    }
+
+    fn created_of(sim: &Fake) -> Vec<(u32, String)> {
+        let sim = sim.0.borrow();
+        sim.created
+            .iter()
+            .map(|(p, k, _)| (*p, k.clone()))
+            .collect()
+    }
+
+    fn six() -> Vec<(u32, String)> {
+        [104, 79]
+            .into_iter()
+            .flat_map(|p| (0..3).map(move |n| (p, sm_k(n))))
+            .collect()
+    }
+
+    /// The sync calls that carried an `ADD` list.
+    fn add_calls(sim: &Fake) -> usize {
+        let sim = sim.0.borrow();
+        sim.inputs
+            .iter()
+            .filter(|(mode, input)| *mode == Mode::Sync && input.add.is_some())
+            .count()
+    }
+
+    #[test]
+    fn missing_instances_are_created_on_task_manager_panels_and_recorded() {
+        let sim = Fake::with_world(add_world());
+        let mut steps = Steps::started(sim.clone(), add_opts());
+        assert_eq!(sim.count("sync"), 1);
+        assert_eq!(
+            created_of(&sim),
+            six(),
+            "ascending per panel, never the top bar"
+        );
+        {
+            let sim = sim.0.borrow();
+            let (_, input) = sim
+                .inputs
+                .iter()
+                .find(|(mode, i)| *mode == Mode::Sync && i.add.is_some())
+                .expect("the sync");
+            let add = input.add.as_ref().expect("add list");
+            assert_eq!(add.len(), 6);
+            assert!(add.iter().all(|a| a.from == PRIMARY && a.widget_type == SM));
+            assert_eq!(input.targets, Some(vec![79, 104]));
+            let keys: Vec<&String> = input.desired.iter().flat_map(|d| d.keys()).collect();
+            assert_eq!(keys, [&sm_k(0), &sm_k(1), &sm_k(2)]);
+            assert!(sim.writes.is_empty(), "no existing widget is written");
+        }
+        // the new widgets carry the desired config and are in the status
+        for (_, key, id) in sim.0.borrow().created.iter() {
+            let n = crate::plasma::split_logical_key(key).1;
+            assert_eq!(sim.config(*id), sm_cfg(TITLES[n as usize]));
+        }
+        // recorded per key: created and members, 104 first
+        let snap = steps.snapshot().clone();
+        for n in 0..3u32 {
+            let e = snap.entry(&sm_k(n)).expect("stored");
+            assert_eq!(e.created, [9000 + n, 9003 + n]);
+            let mut members = vec![smw(PRIMARY, n), 9000 + n, 9003 + n];
+            members.sort_unstable();
+            assert_eq!(e.members, members);
+        }
+        assert!(!snap.pending());
+        let events = steps.events();
+        let last = statuses(&events).last().expect("status").0.clone();
+        assert!(last.is_all_in_sync());
+        assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+        // the follow-up cycle is a no-op: no write, no add, same snapshot
+        steps.settle();
+        steps.send(Msg::SyncNow);
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("sync"), 1);
+        assert_eq!(steps.snapshot(), &snap);
+    }
+
+    #[test]
+    fn a_new_key_is_adopted_first_and_created_on_the_next_look() {
+        // the snapshot knows the task bar and tray only: the monitors are adopted, and the same
+        // check goes on to create them elsewhere
+        let sim = Fake::with_world(add_world());
+        let mut opts = Opts::new(true);
+        opts.snapshot = agreed();
+        let steps = Steps::started(sim.clone(), opts);
+        assert_eq!(created_of(&sim), six());
+        assert_eq!(
+            steps.snapshot().entry(&sm_k(2)).map(|e| e.created.len()),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn nothing_is_created_without_auto_sync() {
+        let sim = Fake::with_world(add_world());
+        let mut opts = add_opts();
+        opts.auto_sync = false;
+        let _steps = Steps::started(sim.clone(), opts);
+        assert_eq!(sim.count("sync"), 0);
+        assert!(created_of(&sim).is_empty());
+    }
+
+    #[test]
+    fn a_halted_key_gets_no_widgets_and_cuts_off_the_later_instances() {
+        let sim = Fake::with_world(add_world());
+        let mut steps = Steps::new(sim.clone(), add_opts());
+        steps.rig.worker.halted.insert(sm_k(1));
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(
+            created_of(&sim),
+            vec![(104, sm_k(0)), (79, sm_k(0))],
+            "#2 would get the wrong ordinal without #1"
+        );
+        // the planner is never asked to write the halted key
+        let snap = steps.snapshot();
+        assert!(snap.entry(&sm_k(1)).is_some_and(|e| e.created.is_empty()));
+    }
+
+    #[test]
+    fn a_failed_add_is_reported_and_not_retried_until_the_config_changes() {
+        let sim = Fake::with_world(add_world());
+        sim.0.borrow_mut().add_fails = true;
+        let mut steps = Steps::started(sim.clone(), add_opts());
+        assert_eq!(add_calls(&sim), 1);
+        assert!(created_of(&sim).is_empty());
+        let events = steps.events();
+        assert!(
+            errors(&events)
+                .iter()
+                .any(|e| e
+                    .starts_with("Widget anlegen fehlgeschlagen: Systemmonitor 1 auf Panel 104")),
+            "{:?}",
+            errors(&events)
+        );
+        assert!(
+            steps
+                .snapshot()
+                .entry(&sm_k(0))
+                .is_some_and(|e| e.created.is_empty())
+        );
+        // later cycles (a user change elsewhere) do not try again
+        for i in 0..3 {
+            steps.settle();
+            pin(&sim, 104, &format!("applications:p{i}.desktop"));
+            steps.send(Msg::ConfigChanged);
+        }
+        assert_eq!(add_calls(&sim), 1, "once per run");
+        // a changed desired config for a key allows its next attempt, the others stay tried
+        sim.0.borrow_mut().add_fails = false;
+        steps.settle();
+        retitle(&sim, PRIMARY, 0, "CPU 2");
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(add_calls(&sim), 2);
+        assert_eq!(created_of(&sim), vec![(104, sm_k(0)), (79, sm_k(0))]);
+        for (_, _, id) in sim.0.borrow().created.iter() {
+            assert_eq!(sim.config(*id), sm_cfg("CPU 2"));
+        }
+        // "sync now" tries everything again
+        steps.send(Msg::SyncNow);
+        assert_eq!(add_calls(&sim), 3);
+        assert_eq!(created_of(&sim).len(), 6);
+    }
+
+    #[test]
+    fn an_add_that_never_shows_up_is_recorded_reported_and_not_looped() {
+        let sim = Fake::with_world(add_world());
+        sim.0.borrow_mut().add_ghosts = true;
+        let mut steps = Steps::started(sim.clone(), add_opts());
+        assert_eq!(add_calls(&sim), 1);
+        let events = steps.events();
+        assert!(
+            errors(&events)
+                .iter()
+                .any(|e| e.contains("erscheint aber nicht im Status")),
+            "{:?}",
+            errors(&events)
+        );
+        // the ids the script reported are recorded anyway (nothing is orphaned silently)
+        assert_eq!(
+            steps.snapshot().entry(&sm_k(0)).map(|e| e.created.clone()),
+            Some(vec![9000, 9001]),
+            "104 and 79 each got a (ghost) instance 0; the later ordinals were refused"
+        );
+        steps.settle();
+        pin(&sim, 79, "applications:x.desktop");
+        steps.send(Msg::ConfigChanged);
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(add_calls(&sim), 1);
     }
 
     // ---- flip-flop guard ----
