@@ -238,6 +238,54 @@
     function flushReadErrors(into) { for (var m in readErrors) if (hasOwn(readErrors, m)) into.push(m); }
     function hasOwn(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
 
+    // Splits a flat nested key "A/B|key" into { path: ["A", "B"], key: "key" } (the first "|" separates: group names contain none).
+    function splitNestedKey(flat) {
+        var i = flat.indexOf("|"), head = flat.slice(0, i);
+        return { path: head === "" ? [] : head.split("/"), key: flat.slice(i + 1) };
+    }
+    // Write order of nested keys: depth first like the spike (keys of a group, then its subgroups, "Appearance" before the other
+    // subgroups on every level), so that chartFace is in place before the groups that depend on it.
+    function nestedBefore(a, b) {
+        var pa = a.path, pb = b.path, i = 0;
+        while (i < pa.length && i < pb.length && pa[i] === pb[i]) i++;
+        if (i === pa.length && i === pb.length) return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+        if (i === pa.length) return -1;   // a is a key of the group that b is nested in
+        if (i === pb.length) return 1;
+        if ((pa[i] === "Appearance") !== (pb[i] === "Appearance")) return pa[i] === "Appearance" ? -1 : 1;
+        return pa[i] < pb[i] ? -1 : 1;
+    }
+    function writeNestedKeys(w, items) {
+        var sorted = [], i;
+        for (i = 0; i < items.length; i++) { var sp = splitNestedKey(items[i].key); sorted.push({ flat: items[i].key, path: sp.path, key: sp.key, value: String(items[i].value) }); }
+        sorted.sort(nestedBefore);
+        for (i = 0; i < sorted.length; i++) {
+            w.currentConfigGroup = sorted[i].path;
+            w.writeConfig(sorted[i].key, sorted[i].value);   // always the plain string, never an array and never ""
+        }
+        return sorted;
+    }
+    // Writes the nested differences of d (keys that are only on the target cannot be deleted: they stay "unresolved") and repairs:
+    // writing a nested Appearance|chartFace (FaceGrid/Appearance) also overwrites the top-level Appearance|chartFace, so the widget is re-read
+    // and every key that still differs from the baseline is rewritten, up to NESTED_REPAIR_ROUNDS times. Returns the repaired flat keys.
+    function writeNested(w, d, base, unresolved, r) {
+        var items = [], i;
+        for (i = 0; i < d.length; i++) {
+            if (d[i].action === "unresolved") { unresolved.push(d[i].key); continue; }
+            items.push(d[i]);
+            r.changedKeys.push(d[i].key);
+        }
+        writeNestedKeys(w, items);
+        var repaired = [];
+        for (var round = 0; round < NESTED_REPAIR_ROUNDS; round++) {
+            var again = [], left = differ(base, readNested(w));
+            for (i = 0; i < left.length; i++) if (left[i].action === "write") again.push(left[i]);
+            if (!again.length) break;
+            writeNestedKeys(w, again);
+            for (i = 0; i < again.length; i++) if (!inArr(repaired, again[i].key)) repaired.push(again[i].key);
+        }
+        if (repaired.length) r.repairedKeys = repaired;
+    }
+
     // Applies a pure reorder of "launchers" live. A plain write changes the config but not the bar: the view order comes from
     // TasksModel's manual sort map, which is only re-sorted when launchers are inserted or removed, and forceResort() is not
     // reachable from scripting. So: remove all launcher rows and re-insert them in the new order (same event-loop turn, no frame
@@ -331,7 +379,12 @@
                 r.stale = true;   // changed since the caller looked: leave it alone, the caller re-reads and re-plans
                 writes = false;
             }
-            if (mode === "sync" && d.length && canWrite && !r.stale) {
+            if (mode === "sync" && d.length && canWrite && !r.stale && inArr(NESTED_TYPES, type)) {
+                writeNested(w, d, base, unresolved, r);
+                var nafter = differ(base, readNested(w));
+                r.verifiedInSync = true;
+                for (di = 0; di < nafter.length; di++) if (nafter[di].action === "write") r.verifiedInSync = false;
+            } else if (mode === "sync" && d.length && canWrite && !r.stale) {
                 w.currentConfigGroup = ["General"];
                 for (di = 0; di < d.length; di++) {
                     if (d[di].action === "unresolved") { unresolved.push(d[di].key); continue; }
