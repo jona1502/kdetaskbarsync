@@ -1,0 +1,11 @@
+{
+  "url": "https://api.github.com/repos/jona1502/kdetaskbarsync/releases/1",
+  "html_url": "https://github.com/jona1502/kdetaskbarsync/releases/tag/v0.3.0",
+  "id": 1,
+  "tag_name": "v0.3.0",
+  "name": "v0.3.0",
+  "draft": false,
+  "prerelease": false,
+  "published_at": "2026-12-20T10:00:00Z",
+  "body": "## Changelog\n\n- feat: update check"
+}
