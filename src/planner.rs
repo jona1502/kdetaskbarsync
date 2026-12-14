@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use crate::config::{Canon, Config, Entry, Value};
-use crate::plasma::{Primary, Report, Status, WidgetResult, split_logical_key};
+use crate::plasma::{Primary, Report, Status, TASKBAR_TYPES, WidgetResult, split_logical_key};
 use crate::snapshot::Snapshot;
 
 /// How long after our own write a widget is not trusted as a source (echo of the write).
@@ -68,6 +68,31 @@ pub enum Action {
     Bootstrap(SyncAction),
 }
 
+/// Widget types that are created on panels that lack them (nothing else is ever added).
+pub const ADD_TYPES: [&str; 1] = [SYSTEMMONITOR];
+
+/// What a missing instance of a logical key must look like and where its position is modelled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddModel {
+    /// The config the new widget gets (the desired config of the key).
+    pub desired: Config,
+    /// The panel whose layout is the model: the planner's source panel if the key has one,
+    /// else the primary panel, else the lowest (screen, panel) that has the instance.
+    pub reference: u32,
+}
+
+/// One widget to create: logical key `key` is missing on `panel`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Add {
+    pub panel: u32,
+    /// Logical key `type#instance`.
+    pub key: String,
+    pub widget_type: String,
+    pub instance: u32,
+    pub reference: u32,
+    pub desired: Config,
+}
+
 /// The canonical config and members to store. For `Action::Nothing` it can be committed
 /// right away, for a sync only after the write has been verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,12 +140,18 @@ pub struct TypePlan {
     /// German hint for the user about overridden changes.
     pub notice: Option<String>,
     pub reason: Reason,
+    /// Set for the keys of [`ADD_TYPES`]: how a missing instance of the key is created.
+    pub model: Option<AddModel>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     /// One plan per logical key found in the report.
     pub types: Vec<TypePlan>,
+    /// Widgets to create, ordered by (screen, panel, type, instance): ascending instances per
+    /// panel and type, without gaps. Only panels with a task manager on a screen other than
+    /// the primary panel get widgets; only the types of [`ADD_TYPES`] are ever listed.
+    pub adds: Vec<Add>,
     /// The snapshot was pending and is being recovered from; the caller clears the flag once
     /// the plan is applied and verified.
     pub pending_recovery: bool,
@@ -178,7 +209,7 @@ pub fn decide(input: &Input<'_>) -> Plan {
             by_key.entry(w.logical_key()).or_default().push(part);
         }
     }
-    let types = by_key
+    let types: Vec<TypePlan> = by_key
         .into_iter()
         .map(|(key, mut parts)| {
             parts.sort_by_key(Part::order_key);
@@ -186,10 +217,69 @@ pub fn decide(input: &Input<'_>) -> Plan {
         })
         .collect();
     let pending_recovery = input.mode == SourceMode::Any && input.snapshot.pending();
+    let adds = plan_adds(&ctx, &types);
     Plan {
         types,
+        adds,
         pending_recovery,
     }
+}
+
+/// The widgets to create: every logical key of [`ADD_TYPES`] that the report lists as missing
+/// on a participating panel. Participating: on a screen, has a task manager, is not the
+/// primary panel (a widget the user removed there is not brought back from a copy). Per panel
+/// and type the ordinals must continue the widgets already there, so a gap stops the list.
+fn plan_adds(ctx: &Ctx<'_>, types: &[TypePlan]) -> Vec<Add> {
+    let results = &ctx.input.report.results;
+    let has_taskbar: BTreeSet<u32> = results
+        .iter()
+        .filter(|w| w.screen >= 0 && w.widget.is_some())
+        .filter(|w| TASKBAR_TYPES.contains(&w.widget_type.as_str()))
+        .map(|w| w.panel)
+        .collect();
+    let mut missing: BTreeMap<(i32, u32, &str), BTreeSet<u32>> = BTreeMap::new();
+    for w in results.iter().filter(|w| {
+        w.status == Status::Missing
+            && w.widget.is_none()
+            && w.screen >= 0
+            && Some(w.panel) != ctx.primary
+            && has_taskbar.contains(&w.panel)
+            && ADD_TYPES.contains(&w.widget_type.as_str())
+    }) {
+        if let Some(n) = w.instance {
+            missing
+                .entry((w.screen, w.panel, w.widget_type.as_str()))
+                .or_default()
+                .insert(n);
+        }
+    }
+    let mut adds = Vec::new();
+    for ((_, panel, ty), ordinals) in missing {
+        let have = results
+            .iter()
+            .filter(|w| w.panel == panel && w.widget_type == ty && w.widget.is_some())
+            .count();
+        let have = u32::try_from(have).unwrap_or(u32::MAX);
+        for (n, next) in ordinals.into_iter().zip(have..) {
+            let key = format!("{ty}#{n}");
+            let model = types
+                .iter()
+                .find(|tp| tp.key == key)
+                .and_then(|tp| tp.model.as_ref());
+            let (true, Some(model)) = (n == next, model) else {
+                break;
+            };
+            adds.push(Add {
+                panel,
+                key,
+                widget_type: ty.to_string(),
+                instance: n,
+                reference: model.reference,
+                desired: model.desired.clone(),
+            });
+        }
+    }
+    adds
 }
 
 impl Ctx<'_> {
@@ -276,6 +366,7 @@ fn finish(
     notice: Option<String>,
 ) -> TypePlan {
     let want = desired.canon();
+    let model = add_model(ctx, key, parts, &desired, &source);
     let targets: Vec<&Part<'_>> = parts.iter().filter(|p| needs_write(&want, p)).collect();
     let mut members: Vec<u32> = parts.iter().map(|p| p.widget).collect();
     members.sort_unstable();
@@ -304,6 +395,7 @@ fn finish(
             new_snapshot,
             notice,
             reason,
+            model,
         };
     }
 
@@ -330,7 +422,30 @@ fn finish(
         new_snapshot,
         notice,
         reason,
+        model,
     }
+}
+
+/// The model for creating missing instances of `key`, for the types of [`ADD_TYPES`].
+fn add_model(
+    ctx: &Ctx<'_>,
+    key: &str,
+    parts: &[Part<'_>],
+    desired: &Config,
+    source: &Source,
+) -> Option<AddModel> {
+    if !ADD_TYPES.contains(&split_logical_key(key).0) {
+        return None;
+    }
+    let from_source = match source {
+        Source::Panel(panel) => parts.iter().find(|p| p.panel == *panel),
+        Source::Merged(_) | Source::Canonical => None,
+    };
+    let reference = from_source.or_else(|| ctx.preferred(parts))?.panel;
+    Some(AddModel {
+        desired: desired.clone(),
+        reference,
+    })
 }
 
 /// Plans a sync that takes `part`'s config as desired.
@@ -368,6 +483,7 @@ fn plan_type(ctx: &Ctx<'_>, t: &str, parts: &[Part<'_>]) -> TypePlan {
                 new_snapshot: None,
                 notice: None,
                 reason: Reason::PrimaryLacksType,
+                model: None,
             },
         };
     }
@@ -601,6 +717,7 @@ fn empty_plan(t: &str) -> TypePlan {
         new_snapshot: None,
         notice: None,
         reason: Reason::InSync,
+        model: None,
     }
 }
 
@@ -1660,6 +1777,178 @@ mod tests {
                 .members,
             vec![smw(179, 2)]
         );
+    }
+
+    // ---- creating missing widgets (Action::Add) ----
+
+    /// The systemmonitor world plus a task manager on the given panels; `sm` is the report of
+    /// the monitors, `bars` are (panel, screen) with a task manager.
+    fn with_bars(mut r: Report, bars: &[(u32, i32)]) -> Report {
+        for (panel, screen) in bars {
+            r.results.push(result(
+                *panel,
+                *screen,
+                TASKS,
+                Some(tw(*panel)),
+                Some(&tasks(&BASE_L)),
+            ));
+        }
+        r
+    }
+
+    fn missing(r: &mut Report, panel: u32, screen: i32, key: &str) {
+        r.results.push(result(panel, screen, key, None, None));
+    }
+
+    /// Master with CPU/GPU/RAM, panels 104 (screen 1) and 79 (screen 2) with a task manager and
+    /// no monitor; the report lists the three keys as missing there.
+    fn add_world() -> Env {
+        let mut r = sm_report(&[(179, 0, CPU_GPU_RAM)]);
+        for (panel, screen) in [(104, 1), (79, 2)] {
+            for n in 0..3 {
+                missing(&mut r, panel, screen, &sm_key(n));
+            }
+        }
+        let mut env = Env::new(with_bars(r, &[(179, 0), (104, 1), (79, 2)]));
+        sm_snapshot(&mut env, ["CPU", "GPU", "RAM"], &[179]);
+        env
+    }
+
+    fn add_keys(plan: &Plan) -> Vec<(u32, String)> {
+        plan.adds.iter().map(|a| (a.panel, a.key.clone())).collect()
+    }
+
+    #[test]
+    fn missing_whitelisted_keys_are_added_on_participating_panels_in_ascending_order() {
+        let plan = add_world().run();
+        let expected: Vec<(u32, String)> = [104, 79]
+            .into_iter()
+            .flat_map(|p| (0..3).map(move |n| (p, sm_key(n))))
+            .collect();
+        assert_eq!(add_keys(&plan), expected);
+        for (add, n) in plan.adds.iter().zip((0..3).cycle()) {
+            assert_eq!(add.instance, n);
+            assert_eq!(add.widget_type, SM);
+            assert_eq!(add.reference, 179, "the primary panel is the model");
+            assert_eq!(
+                add.desired.canon(),
+                sm_cfg(["CPU", "GPU", "RAM"][n as usize]).canon()
+            );
+        }
+        // nothing to write to existing widgets: the plans themselves stay no-ops
+        assert!(plan.types.iter().all(|t| t.action == Action::Nothing));
+    }
+
+    #[test]
+    fn nothing_is_added_to_panels_without_a_task_manager_or_a_screen_or_to_the_primary() {
+        let mut r = sm_report(&[(104, 1, CPU_GPU_RAM)]);
+        // 179: primary, lacks the monitors (the user removed them there); 90: no task manager;
+        // 91: not on a screen; 79: a plain taskmanager widget (the other flavour) is enough
+        for (panel, screen) in [(179, 0), (90, 3), (91, -1), (79, 2)] {
+            for n in 0..3 {
+                missing(&mut r, panel, screen, &sm_key(n));
+            }
+        }
+        r.results
+            .push(result(90, 3, TRAY, Some(yw(90)), Some(&tray(&BASE_T))));
+        let mut r = with_bars(r, &[(179, 0), (104, 1), (91, -1)]);
+        let mut other = result(79, 2, TASKS, Some(tw(79)), Some(&tasks(&BASE_L)));
+        other.widget_type = "org.kde.plasma.taskmanager".into();
+        r.results.push(other);
+        let mut env = Env::new(r);
+        sm_snapshot(&mut env, ["CPU", "GPU", "RAM"], &[104]);
+        let plan = env.run();
+        assert_eq!(
+            add_keys(&plan),
+            (0..3).map(|n| (79, sm_key(n))).collect::<Vec<_>>()
+        );
+        assert_eq!(plan.adds[0].reference, 104, "the primary has no instance");
+    }
+
+    #[test]
+    fn types_outside_the_whitelist_are_never_added() {
+        let mut r = with_kickoff(three(&BASE_L, &BASE_L, &BASE_L), &[(179, 0, "start", true)]);
+        missing(&mut r, 104, 1, KICK);
+        missing(&mut r, 79, 2, KICK);
+        missing(&mut r, 104, 1, "org.kde.plasma.icontasks#1");
+        let mut env = Env::new(r).agreed(&BASE_L, &BASE_T, &[179, 104, 79]);
+        env.snap.set_entry(
+            KICK,
+            serde_json::to_value(kickoff("start", true)).expect("serialises"),
+            vec![3179],
+        );
+        let plan = env.run();
+        assert!(plan.adds.is_empty(), "{:?}", plan.adds);
+        assert!(of(&plan, KICK).model.is_none());
+        assert!(of(&plan, TASKS).model.is_none());
+    }
+
+    #[test]
+    fn ordinals_continue_the_widgets_already_there_without_gaps() {
+        // 104 has the CPU already: GPU and RAM are added; 79 has CPU and RAM but misses a
+        // widget in between, which cannot be reached by appending: nothing is added there
+        let mut r = sm_report(&[
+            (179, 0, CPU_GPU_RAM),
+            (104, 1, [Some("CPU"), None, None]),
+            (79, 2, [Some("CPU"), None, None]),
+        ]);
+        for n in 1..3 {
+            missing(&mut r, 104, 1, &sm_key(n));
+        }
+        missing(&mut r, 79, 2, &sm_key(2));
+        let mut env = Env::new(with_bars(r, &[(179, 0), (104, 1), (79, 2)]));
+        sm_snapshot(&mut env, ["CPU", "GPU", "RAM"], &[179, 104, 79]);
+        let plan = env.run();
+        assert_eq!(
+            add_keys(&plan),
+            vec![(104, sm_key(1)), (104, sm_key(2))],
+            "79 would get the ordinal 1 for the key #2"
+        );
+    }
+
+    #[test]
+    fn keys_without_a_plan_or_in_primary_mode_without_the_primary_are_not_added() {
+        // the key has no widget anywhere: no plan, no desired config, no add
+        let mut r = sm_report(&[(179, 0, [Some("CPU"), None, None])]);
+        for n in 0..3 {
+            missing(&mut r, 104, 1, &sm_key(n));
+        }
+        let mut env = Env::new(with_bars(r, &[(179, 0), (104, 1)]));
+        sm_snapshot(&mut env, ["CPU", "GPU", "RAM"], &[179]);
+        assert_eq!(add_keys(&env.run()), vec![(104, sm_key(0))]);
+        // primary mode: a key the primary lacks has no plan either
+        let mut r = sm_report(&[(104, 1, CPU_GPU_RAM)]);
+        for n in 0..3 {
+            missing(&mut r, 79, 2, &sm_key(n));
+        }
+        let mut env = Env::new(with_bars(r, &[(179, 0), (104, 1), (79, 2)]));
+        env.mode = SourceMode::Primary;
+        assert!(env.run().adds.is_empty());
+    }
+
+    #[test]
+    fn a_changed_source_gives_the_new_widgets_its_config_and_position_model() {
+        // the user edited the CPU on 104; 79 lacks all three: the new CPU gets the edited
+        // config and is positioned like on 104 (the source), the others like on the primary
+        let mut r = sm_report(&[
+            (179, 0, CPU_GPU_RAM),
+            (104, 1, [Some("CPU!"), Some("GPU"), Some("RAM")]),
+        ]);
+        for n in 0..3 {
+            missing(&mut r, 79, 2, &sm_key(n));
+        }
+        let mut env = Env::new(with_bars(r, &[(179, 0), (104, 1), (79, 2)]));
+        sm_snapshot(&mut env, ["CPU", "GPU", "RAM"], &[179, 104]);
+        let plan = env.run();
+        assert_eq!(plan.adds.len(), 3);
+        let cpu = &plan.adds[0];
+        assert_eq!(cpu.desired.canon(), sm_cfg("CPU!").canon());
+        assert_eq!(cpu.reference, 104);
+        assert_eq!(plan.adds[1].reference, 179);
+        assert!(matches!(
+            of(&plan, &sm_key(0)).action,
+            Action::Sync(ref s) if s.source == Source::Panel(104)
+        ));
     }
 
     #[test]
