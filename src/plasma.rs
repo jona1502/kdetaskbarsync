@@ -264,14 +264,25 @@ pub struct FpReport {
 }
 
 /// Logical widget key `type#n`: the type plus the instance ordinal (a missing ordinal counts as 0).
-#[allow(dead_code)] // used by the per-instance planner (Phase 6)
 fn logical_key_of(widget_type: &str, instance: Option<u32>) -> String {
     format!("{widget_type}#{}", instance.unwrap_or(0))
 }
 
+/// Splits a logical key `type#n` into the widget plugin id and the ordinal; a key without a
+/// valid `#n` suffix is a bare type (ordinal 0).
+pub fn split_logical_key(key: &str) -> (&str, u32) {
+    match key.rsplit_once('#') {
+        Some((ty, n)) => match n.parse() {
+            Ok(n) => (ty, n),
+            Err(_) => (key, 0),
+        },
+        None => (key, 0),
+    }
+}
+
 impl FpEntry {
     /// Logical key `type#n`, see [`logical_key_of`].
-    #[allow(dead_code)] // used by the per-instance planner (Phase 6)
+    #[allow(dead_code)] // used by the poll gate once the app compares logical keys
     pub fn logical_key(&self) -> String {
         logical_key_of(&self.widget_type, self.instance)
     }
@@ -344,7 +355,6 @@ pub struct PanelRow<'a> {
 
 impl WidgetResult {
     /// Logical key `type#n`, see [`logical_key_of`].
-    #[allow(dead_code)] // used by the per-instance planner (Phase 6)
     pub fn logical_key(&self) -> String {
         logical_key_of(&self.widget_type, self.instance)
     }

@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{Config, Desired};
-use crate::planner::{self, Action, Input, Plan, Reason, SETTLE, Source, TypePlan, display_name};
+use crate::planner::{self, Action, Input, Plan, Reason, SETTLE, Source, TypePlan, key_name};
 use crate::plasma::{Plasma, PlasmaApi, PlasmaError, Report, ScriptInput, Status};
 use crate::snapshot::{LoadStatus, Snapshot};
 use crate::state::{SourceMode, State};
@@ -268,7 +268,7 @@ fn script_input(syncing: &[&TypePlan]) -> ScriptInput {
     let mut panels = BTreeSet::new();
     for tp in syncing {
         if let Action::Sync(sync) | Action::Bootstrap(sync) = &tp.action {
-            desired.insert(tp.widget_type.clone(), sync.desired.clone());
+            desired.insert(tp.key.clone(), sync.desired.clone());
             expect.extend(sync.expect.iter().map(|(k, v)| (*k, v.clone())));
             panels.extend(sync.target_panels.iter().copied());
         }
@@ -726,8 +726,8 @@ where
         // types the planner wants to write but that are stopped; their plan is not committed
         let mut stopped: HashSet<&str> = HashSet::new();
         for tp in plan.types.iter().filter(|tp| writes(tp)) {
-            if self.halted.contains(&tp.widget_type) || self.flip_flopping(tp, now) {
-                stopped.insert(tp.widget_type.as_str());
+            if self.halted.contains(&tp.key) || self.flip_flopping(tp, now) {
+                stopped.insert(tp.key.as_str());
             } else {
                 syncing.push(tp);
             }
@@ -751,7 +751,7 @@ where
         let mut write_ahead = false;
         for tp in &syncing {
             if let Some(new) = &tp.new_snapshot {
-                self.store_type(&tp.widget_type, new);
+                self.store_type(&tp.key, new);
                 write_ahead = true;
             }
         }
@@ -783,9 +783,10 @@ where
 
         let after = self.read_status()?;
         self.trace.mark("verify");
-        let synced: HashSet<&str> = syncing.iter().map(|tp| tp.widget_type.as_str()).collect();
+        let synced: HashSet<&str> = syncing.iter().map(|tp| tp.key.as_str()).collect();
         let converged = !after.results.iter().any(|w| {
-            synced.contains(w.widget_type.as_str()) && (w.needs_sync() || w.status == Status::Error)
+            synced.contains(w.logical_key().as_str())
+                && (w.needs_sync() || w.status == Status::Error)
         });
         if converged {
             self.commit(&plan, &stopped);
@@ -813,7 +814,7 @@ where
         let Source::Panel(panel) = sync.source else {
             return false;
         };
-        let log = self.sources.entry(tp.widget_type.clone()).or_default();
+        let log = self.sources.entry(tp.key.clone()).or_default();
         while log
             .front()
             .is_some_and(|(at, _)| now.saturating_duration_since(*at) > FLIP_WINDOW)
@@ -831,9 +832,9 @@ where
         let text = format!(
             "{FLIP_FLOP_PREFIX} zwischen Panel {} ({}), Auto-Sync für diesen Typ gestoppt. \"Jetzt syncen\" setzt ihn fort.",
             list.join(" und "),
-            display_name(&tp.widget_type),
+            key_name(&tp.key),
         );
-        self.halted.insert(tp.widget_type.clone());
+        self.halted.insert(tp.key.clone());
         self.report_error(text);
         true
     }
@@ -863,9 +864,9 @@ where
         let before = self.snapshot.clone();
         for tp in &plan.types {
             if let Some(new) = &tp.new_snapshot
-                && !skip.contains(tp.widget_type.as_str())
+                && !skip.contains(tp.key.as_str())
             {
-                self.store_type(&tp.widget_type, new);
+                self.store_type(&tp.key, new);
             }
         }
         self.snapshot.set_pending(false);
@@ -879,7 +880,8 @@ where
     fn rebaselined(&mut self, report: Report) -> Res<Report> {
         let outdated = report.results.iter().any(|w| {
             w.status == Status::Master
-                || (w.status == Status::NoBaseline && self.snapshot.entry(&w.widget_type).is_some())
+                || (w.status == Status::NoBaseline
+                    && self.snapshot.entry(&w.logical_key()).is_some())
         });
         if outdated {
             self.read_status()
@@ -1024,6 +1026,9 @@ mod tests {
 
     const TASKS: &str = "org.kde.plasma.icontasks";
     const TRAY: &str = "org.kde.plasma.systemtray";
+    // logical keys of the single instance of each type
+    const TASKS_K: &str = "org.kde.plasma.icontasks#0";
+    const TRAY_K: &str = "org.kde.plasma.systemtray#0";
     /// The panel on screen 0.
     const PRIMARY: u32 = 179;
     const PANELS: [(u32, i32); 3] = [(179, 0), (104, 1), (79, 2)];
@@ -1112,6 +1117,8 @@ mod tests {
         panel: u32,
         screen: i32,
         ty: &'static str,
+        /// Ordinal among the widgets of the type on the panel.
+        instance: u32,
         widget: u32,
         config: Config,
     }
@@ -1127,6 +1134,7 @@ mod tests {
                         panel,
                         screen,
                         ty: TASKS,
+                        instance: 0,
                         widget: tw(panel),
                         config: tasks(&BASE_L),
                     },
@@ -1134,6 +1142,7 @@ mod tests {
                         panel,
                         screen,
                         ty: TRAY,
+                        instance: 0,
                         widget: yw(panel),
                         config: tray(&BASE_T),
                     },
@@ -1151,8 +1160,8 @@ mod tests {
         t.sort_unstable();
         let mut y = members(yw);
         y.sort_unstable();
-        snap.set_entry(TASKS, value(tasks(&BASE_L)), t);
-        snap.set_entry(TRAY, value(tray(&BASE_T)), y);
+        snap.set_entry(TASKS_K, value(tasks(&BASE_L)), t);
+        snap.set_entry(TRAY_K, value(tray(&BASE_T)), y);
         snap
     }
 
@@ -1244,13 +1253,20 @@ mod tests {
         }
     }
 
+    impl FakeWidget {
+        /// Logical key `type#n`.
+        fn key(&self) -> String {
+            format!("{}#{}", self.ty, self.instance)
+        }
+    }
+
     fn result_of(w: &FakeWidget, status: Status) -> WidgetResult {
         WidgetResult {
             panel: w.panel,
             screen: w.screen,
             widget_type: w.ty.to_string(),
             widget: Some(w.widget),
-            instance: None,
+            instance: Some(w.instance),
             status,
             changed_keys: vec![],
             diff_keys: (status == Status::Differs).then(|| vec!["launchers".to_string()]),
@@ -1309,7 +1325,7 @@ mod tests {
                         screen: w.screen,
                         widget_type: w.ty.to_string(),
                         widget: w.widget,
-                        instance: None,
+                        instance: Some(w.instance),
                         fp: w.config.canon().fp(),
                     })
                     .collect(),
@@ -1329,7 +1345,7 @@ mod tests {
             for w in sim.widgets.iter().filter(|w| w.screen >= 0) {
                 let canon = w.config.canon();
                 let status = match &input.desired {
-                    Some(desired) => match desired.get(w.ty) {
+                    Some(desired) => match desired.get(&w.key()) {
                         None => Status::NoBaseline,
                         Some(c) if c.canon() == canon => Status::InSync,
                         Some(_) => Status::Differs,
@@ -1377,7 +1393,7 @@ mod tests {
             let desired = input.desired.clone().unwrap_or_default();
             let mut results = Vec::new();
             for w in sim.widgets.iter_mut().filter(|w| w.screen >= 0) {
-                let Some(want) = desired.get(w.ty) else {
+                let Some(want) = desired.get(&w.key()) else {
                     continue;
                 };
                 let differs = w.config.canon() != want.canon();
@@ -1657,7 +1673,7 @@ mod tests {
 
         /// The canonical launchers of the task manager in the worker's snapshot.
         fn canonical_launchers(&self) -> Vec<String> {
-            let entry = self.snapshot().entry(TASKS).expect("tasks in snapshot");
+            let entry = self.snapshot().entry(TASKS_K).expect("tasks in snapshot");
             launchers(&serde_json::from_value::<Config>(entry.canonical.clone()).expect("config"))
         }
 
@@ -1688,8 +1704,8 @@ mod tests {
         assert_eq!(out.auto_sync_events(), [true]);
         let last = out.snapshots.last().expect("snapshot saved");
         assert!(!last.pending());
-        assert_eq!(last.entry(TASKS).map(|e| e.members.len()), Some(3));
-        assert_eq!(last.entry(TRAY).map(|e| e.members.len()), Some(3));
+        assert_eq!(last.entry(TASKS_K).map(|e| e.members.len()), Some(3));
+        assert_eq!(last.entry(TRAY_K).map(|e| e.members.len()), Some(3));
         // the first status was read against the legacy master, so it is read again against
         // the new snapshot and that is what the table shows
         assert_eq!(sim.count("status"), 2);
@@ -1733,7 +1749,7 @@ mod tests {
         let mut canonical = tasks(&BASE_L);
         set_launchers(&mut canonical, &new);
         snapshot.set_entry(
-            TASKS,
+            TASKS_K,
             serde_json::to_value(canonical).expect("serialises"),
             vec![1079, 1104, 1179],
         );
@@ -1791,7 +1807,7 @@ mod tests {
         let saved = steps.rig.snapshots.borrow();
         assert_eq!(saved.len(), 2);
         assert!(saved[0].pending() && !saved[1].pending());
-        assert_eq!(saved[0].entry(TASKS), saved[1].entry(TASKS));
+        assert_eq!(saved[0].entry(TASKS_K), saved[1].entry(TASKS_K));
 
         let events = steps.events();
         assert_eq!(sources(&events), [Some((104, 1))]);
@@ -1824,7 +1840,7 @@ mod tests {
         let desired = input.desired.as_ref().expect("desired");
         assert_eq!(
             desired.keys().map(String::as_str).collect::<Vec<_>>(),
-            [TASKS, TRAY]
+            [TASKS_K, TRAY_K]
         );
         let expect = input.expect.as_ref().expect("expect");
         assert!(expect.contains_key(&tw(104)) && expect.contains_key(&yw(79)));
@@ -2406,7 +2422,7 @@ mod tests {
             errs[0].contains("Taskleiste") && errs[0].contains("104") && errs[0].contains("179")
         );
         assert_ne!(sim.launchers(179), sim.launchers(104));
-        assert!(steps.rig.worker.halted.contains(TASKS));
+        assert!(steps.rig.worker.halted.contains(TASKS_K));
     }
 
     #[test]
@@ -2460,7 +2476,7 @@ mod tests {
             .checked_sub(FLIP_WINDOW * 2)
             .expect("the clock has run long enough");
         steps.rig.worker.sources.insert(
-            TASKS.to_string(),
+            TASKS_K.to_string(),
             VecDeque::from([(long_ago, 104), (long_ago, 179), (long_ago, 104)]),
         );
         steps.settle();
@@ -2468,7 +2484,7 @@ mod tests {
         steps.send(Msg::ConfigChanged);
         assert_eq!(sim.count("sync"), 1);
         assert!(errors(&steps.events()).is_empty());
-        assert_eq!(steps.rig.worker.sources[TASKS].len(), 1);
+        assert_eq!(steps.rig.worker.sources[TASKS_K].len(), 1);
     }
 
     #[test]
@@ -2592,7 +2608,7 @@ mod tests {
         let desired = inputs[0].1.desired.as_ref().expect("desired mode");
         assert_eq!(
             desired.keys().map(String::as_str).collect::<Vec<_>>(),
-            [TASKS, TRAY]
+            [TASKS_K, TRAY_K]
         );
         assert!(
             inputs
