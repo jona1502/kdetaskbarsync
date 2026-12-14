@@ -229,4 +229,170 @@ assert.strictEqual(s.result.primary, null);
 assert.ok(find(s.result, 30, ICON).changedKeys.length, "desired mode does not depend on a primary");
 assert.throws(() => run({ panels: [] }, MODE("status")), /no panels/);
 
+// ---- nested config groups (systemmonitor) ----
+const SM = "org.kde.plasma.systemmonitor", NESTED = 'var WATCH_NESTED = true;';
+const nestedScenario = () => JSON.parse(fs.readFileSync(path.join(__dirname, "..", "tests", "fixtures", "mock_nested_scenario.json"), "utf8"));
+const byWidget = (r, id) => r.results.find(x => x.widget === id);
+
+// not watched by default: no result, no read, nothing written
+r = run(nestedScenario(), MODE("status")).result;
+assert.ok(!r.results.some(x => x.type === SM), "systemmonitor is only read with WATCH_NESTED");
+s = run(nestedScenario(), MODE("sync") + "\n" + D);
+assert.ok(!s.result.results.some(x => x.type === SM));
+assert.strictEqual(s.writes.filter(x => [12, 13, 14, 22].includes(x.id)).length, 0);
+
+// recursive read: flat keys "Group/Sub|key", root keys "|key", skipped parts absent, values are scalar strings
+const nr = run(nestedScenario(), MODE("status") + "\n" + NESTED + "\nvar DESIRED = {};");
+assert.strictEqual(nr.writes.length, 0);
+assert.deepStrictEqual(nr.result.errors, []);
+const cpu = byWidget(nr.result, 12), gpu = byWidget(nr.result, 13);
+assert.strictEqual(cpu.status, "no_baseline");
+assert.deepStrictEqual(cpu.config.keys.slice().sort(), [
+    "Appearance|chartFace", "Appearance|title",
+    "SensorColors|cpu/all/averageTemperature", "SensorColors|cpu/all/usage",
+    "SensorLabels|cpu/all/averageTemperature", "SensorLabels|cpu/all/usage",
+    "Sensors|highPrioritySensorIds", "Sensors|totalSensors",
+    "org.kde.ksysguard.textonly/General|groupByTotal"]);
+assert.deepStrictEqual(cpu.config.vals["org.kde.ksysguard.textonly/General|groupByTotal"], { list: false, set: false, v: "true" });
+assert.deepStrictEqual(cpu.config.vals["Sensors|highPrioritySensorIds"], { list: false, set: false, v: '["cpu/all/usage","cpu/all/averageTemperature"]' }, "JSON string, no list heuristic");
+assert.deepStrictEqual(cpu.config.vals["SensorColors|cpu/all/usage"], { list: false, set: false, v: "61,174,233" }, "a comma is not a list here");
+for (const x of [cpu, gpu, byWidget(nr.result, 14)]) {
+    for (const k of x.config.keys) {
+        assert.ok(!k.startsWith("ConfigDialog") && !k.includes("ConfigDialog/"), "ConfigDialog is skipped: " + k);
+        assert.ok(!["|popupWidth", "|popupHeight", "|CurrentPreset"].includes(k), "skipped root key: " + k);
+        assert.strictEqual(x.config.vals[k].list, false);
+    }
+    assert.strictEqual(Object.keys(x.canon).length, x.config.keys.length, "no value is empty");
+}
+assert.deepStrictEqual(cpu.canon["Sensors|highPrioritySensorIds"], ['["cpu/all/usage","cpu/all/averageTemperature"]']);
+assert.deepStrictEqual(gpu.config.keys.filter(k => k.startsWith("FaceGrid")).sort(), [
+    "FaceGrid/Appearance|chartFace", "FaceGrid/Appearance|showTitle", "FaceGrid/SensorColors|gpu/gpu0/fan1", "FaceGrid/Sensors|highPrioritySensorIds"], "stale nested groups are read");
+assert.strictEqual(gpu.config.vals["FaceGrid/Sensors|highPrioritySensorIds"].v, '["gpu/gpu0/fan1"]');
+assert.ok(gpu.config.keys.includes("Appearance|chartFace"));
+// root keys are written "|key"; a group name with "/" or "|" is reported and skipped
+const odd = nestedScenario();
+odd.panels[0].widgets[1].rootKeys.someKey = "x";
+odd.panels[0].widgets[1].groups["Bad/Name"] = { keys: { a: "1" } };
+odd.panels[0].widgets[1].groups.Sub = { groups: { "p|q": { keys: { b: "2" } } }, keys: { c: "3" } };
+let o = run(odd, MODE("status") + "\n" + NESTED + "\nvar DESIRED = {};").result;
+assert.ok(byWidget(o, 12).config.keys.includes("|someKey"));
+assert.ok(byWidget(o, 12).config.keys.includes("Sub|c"));
+assert.ok(!byWidget(o, 12).config.keys.some(k => k.includes("Bad") || k.includes("p|q") || k.endsWith("|a") || k.endsWith("|b")));
+assert.strictEqual(o.errors.length, 2);
+assert.ok(o.errors.some(e => e.includes("Bad/Name")) && o.errors.some(e => e.includes("Sub/p|q")));
+// the other types still read only [General]: output of the legacy scenario is unchanged with WATCH_NESTED
+assert.strictEqual(run(scenario(), MODE("status") + "\n" + NESTED + "\n" + D).result.results.filter(x => x.type !== SM).length, 
+    run(scenario(), MODE("status") + "\n" + D).result.results.length);
+// fp mode reads nested types the same way as status
+const nfp = run(nestedScenario(), MODE("fp") + "\n" + NESTED).result;
+assert.strictEqual(nfp.results.find(x => x.widget === 12).fp, cpu.fp);
+assert.ok(!run(nestedScenario(), MODE("fp")).result.results.some(x => x.type === SM));
+
+// status relative to a nested DESIRED: a differing nested key differs, an equal widget is in sync
+const sm = { [SM]: cpu.config };
+const DN = "var DESIRED = " + JSON.stringify(sm) + ";";
+r = run(nestedScenario(), MODE("status") + "\n" + NESTED + "\n" + DN).result;
+assert.strictEqual(byWidget(r, 12).status, "in_sync");
+assert.strictEqual(byWidget(r, 13).status, "differs");
+assert.ok(byWidget(r, 13).diffKeys.includes("Appearance|title"));
+assert.ok(byWidget(r, 13).diffKeys.includes("FaceGrid/Appearance|chartFace"), "extra keys of the target differ");
+assert.strictEqual(byWidget(r, 22).status, "differs");
+assert.deepStrictEqual(byWidget(r, 22).diffKeys.sort(), Object.keys(cpu.config.vals).sort(), "every baseline key differs from the fresh widget");
+const one = nestedScenario();
+one.panels[0].widgets[1].groups.Appearance.keys.title = "Processor";
+r = run(one, MODE("status") + "\n" + NESTED + "\n" + DN).result;
+assert.strictEqual(byWidget(r, 12).status, "differs");
+assert.deepStrictEqual(byWidget(r, 12).diffKeys, ["Appearance|title"]);
+// empty string == missing, also for nested keys
+const empty = nestedScenario();
+empty.panels[0].widgets[1].groups.Appearance.keys.extra = "";
+r = run(empty, MODE("status") + "\n" + NESTED + "\n" + DN).result;
+assert.strictEqual(byWidget(r, 12).status, "in_sync");
+// the bare-name key tables never apply to nested keys: a nested key named like a launcher list or a default is a plain scalar
+const tbl = nestedScenario();
+Object.assign(tbl.panels[0].widgets[1].groups.Appearance.keys, { launchers: "applications:a.desktop?iconData=1", showOnlyMinimized: "false", favoritesPortedToKAstats: "true", extraItems: "b,a" });
+r = run(tbl, MODE("status") + "\n" + NESTED + "\nvar DESIRED = {};").result;
+const tc = byWidget(r, 12);
+assert.deepStrictEqual(tc.canon["Appearance|launchers"], ["applications:a.desktop?iconData=1"]);
+assert.deepStrictEqual(tc.canon["Appearance|showOnlyMinimized"], ["false"]);
+assert.deepStrictEqual(tc.canon["Appearance|favoritesPortedToKAstats"], ["true"]);
+assert.deepStrictEqual(tc.canon["Appearance|extraItems"], ["b,a"]);
+assert.strictEqual(tc.config.vals["Appearance|extraItems"].list, false);
+
+// sync writes nested keys: per group, Appearance first on every level, values as untouched strings, no read-only parts
+s = run(nestedScenario(), MODE("sync") + "\n" + NESTED + "\n" + DN + "\nvar TARGETS = [20];");
+let w22 = byWidget(s.result, 22);
+assert.deepStrictEqual(w22.errors, undefined);
+assert.strictEqual(w22.verifiedInSync, true);
+assert.strictEqual(w22.repairedKeys, undefined, "nothing to repair without a nested chartFace");
+assert.deepStrictEqual(w22.changedKeys.slice().sort(), Object.keys(cpu.config.vals).sort());
+assert.ok(s.writes.filter(x => x.id === 22).every(x => typeof x.value === "string"), "only strings are written");
+assert.ok(s.writes.filter(x => x.id === 22).every(x => x.group !== "General"), "never [General]");
+const order22 = s.writes.filter(x => x.id === 22).map(x => (x.group || "") + "|" + x.key);
+assert.deepStrictEqual(order22.slice(0, 2), ["Appearance|chartFace", "Appearance|title"], "Appearance first");
+assert.strictEqual(order22[order22.length - 1], "org.kde.ksysguard.textonly/General|groupByTotal", "the first level group order follows Appearance, then by name");
+assert.strictEqual(s.trees[22].groups.Sensors.keys.highPrioritySensorIds, '["cpu/all/usage","cpu/all/averageTemperature"]', "JSON string round-trips bit-identically");
+assert.strictEqual(s.trees[22].groups["org.kde.ksysguard.textonly"].groups.General.keys.groupByTotal, "true");
+assert.strictEqual(s.trees[22].groups.SensorColors.keys["cpu/all/usage"], "61,174,233");
+assert.ok(!("ConfigDialog" in s.trees[22].groups) && !("popupWidth" in s.trees[22].groups), "skipped parts are not written");
+assert.strictEqual(s.trees[22].keys.popupWidth, undefined);
+assert.strictEqual(s.trees[22].keys.CurrentPreset, "org.kde.plasma.systemmonitor", "root key untouched");
+assert.ok(!s.writes.some(x => x.id === 12 || x.id === 13), "other widgets untouched");
+assert.ok(!s.writes.some(x => x.id === 21));
+// a second status run is in sync, and a second sync writes nothing
+const synced = nestedScenario();
+synced.panels[1].widgets[1] = { id: 22, type: SM, config: {}, rootKeys: s.trees[22].keys, groups: s.trees[22].groups };
+r = run(synced, MODE("status") + "\n" + NESTED + "\n" + DN).result;
+assert.strictEqual(byWidget(r, 22).status, "in_sync");
+assert.strictEqual(byWidget(r, 22).fp, byWidget(r, 12).fp);
+assert.strictEqual(run(synced, MODE("sync") + "\n" + NESTED + "\n" + DN).writes.filter(x => x.id === 22).length, 0);
+
+// the chartFace gotcha: writing FaceGrid/Appearance|chartFace overwrites Appearance|chartFace, the repair rewrites it
+const gpuDesired = "var DESIRED = " + JSON.stringify({ [SM]: gpu.config }) + ";";
+s = run(nestedScenario(), MODE("sync") + "\n" + NESTED + "\n" + gpuDesired + "\nvar TARGETS = [20];");
+w22 = byWidget(s.result, 22);
+assert.strictEqual(w22.verifiedInSync, true);
+assert.deepStrictEqual(w22.repairedKeys, ["Appearance|chartFace"]);
+const chart = s.writes.filter(x => x.id === 22 && x.key === "chartFace").map(x => (x.group || "") + "=" + x.value);
+assert.deepStrictEqual(chart, ["Appearance=org.kde.ksysguard.textonly", "FaceGrid/Appearance=org.kde.ksysguard.linechart", "Appearance=org.kde.ksysguard.textonly"],
+    "Appearance first, the nested write clobbers it, the repair writes it again");
+assert.strictEqual(s.trees[22].groups.Appearance.keys.chartFace, "org.kde.ksysguard.textonly");
+assert.strictEqual(s.trees[22].groups.FaceGrid.groups.Appearance.keys.chartFace, "org.kde.ksysguard.linechart", "the nested group stays");
+assert.deepStrictEqual(s.trees[22].groups.FaceGrid.groups.Sensors.keys, { highPrioritySensorIds: '["gpu/gpu0/fan1"]' });
+// the clobbered key is repaired even if it was not part of the diff (target already has the baseline's top-level chartFace)
+const pre = nestedScenario();
+pre.panels[1].widgets[1].groups.Appearance.keys.chartFace = "org.kde.ksysguard.textonly";
+s = run(pre, MODE("sync") + "\n" + NESTED + "\n" + gpuDesired + "\nvar TARGETS = [20];");
+assert.deepStrictEqual(byWidget(s.result, 22).repairedKeys, ["Appearance|chartFace"]);
+assert.strictEqual(byWidget(s.result, 22).verifiedInSync, true);
+assert.strictEqual(s.trees[22].groups.Appearance.keys.chartFace, "org.kde.ksysguard.textonly");
+r = run({ version: "x", panels: [{ id: 10, screen: 0, widgets: [] }, { id: 20, screen: 1, widgets: [{ id: 22, type: SM, config: {}, rootKeys: s.trees[22].keys, groups: s.trees[22].groups }] }] },
+    MODE("status") + "\n" + NESTED + "\n" + gpuDesired).result;
+assert.strictEqual(byWidget(r, 22).status, "in_sync", "second status run is in sync");
+
+// keys only on the target cannot be deleted: reported as unresolved, never written as ""
+const extra = nestedScenario();
+Object.assign(extra.panels[1].widgets[1].groups.Appearance.keys, { staleTitle: "old" });
+extra.panels[1].widgets[1].groups.Stale = { keys: { x: "1" } };
+s = run(extra, MODE("sync") + "\n" + NESTED + "\n" + DN + "\nvar TARGETS = [20];");
+w22 = byWidget(s.result, 22);
+assert.deepStrictEqual(w22.unresolvedKeys.sort(), ["Appearance|staleTitle", "Stale|x"]);
+assert.ok(!s.writes.some(x => x.id === 22 && (x.key === "staleTitle" || x.key === "x" || x.value === "")), "no key is written as an empty string");
+assert.strictEqual(s.trees[22].groups.Appearance.keys.staleTitle, "old");
+assert.strictEqual(w22.verifiedInSync, true, "unresolved keys are not a write difference");
+assert.strictEqual(w22.status, "differs");
+// not targeted / stale: nested widgets are left alone like the others
+s = run(nestedScenario(), MODE("sync") + "\n" + NESTED + "\n" + DN + "\nvar TARGETS = [10];");
+assert.strictEqual(byWidget(s.result, 22).notTargeted, true);
+assert.ok(!s.writes.some(x => x.id === 22));
+s = run(nestedScenario(), MODE("sync") + "\n" + NESTED + "\n" + DN + '\nvar EXPECT = {"22": "{}"};');
+assert.strictEqual(byWidget(s.result, 22).stale, true);
+assert.ok(!s.writes.some(x => x.id === 22));
+// legacy path (no DESIRED) writes nested keys the same way
+s = run(nestedScenario(), MODE("sync") + "\n" + NESTED);
+assert.ok(s.writes.some(x => x.id === 22), "legacy: the first widget of the type on the master panel (the CPU) is the baseline");
+assert.ok(s.writes.every(x => x.id === 22), "only the other panel is written");
+assert.strictEqual(byWidget(s.result, 22).verifiedInSync, true);
+assert.strictEqual(s.trees[22].groups.Sensors.keys.highPrioritySensorIds, '["cpu/all/usage","cpu/all/averageTemperature"]');
+
 console.log("mock_selftest: ok");

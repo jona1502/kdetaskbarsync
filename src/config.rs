@@ -1,6 +1,10 @@
 //! Typed model of a widget's `[General]` config as `sync.js` reads and accepts it, plus the
 //! canonical comparison form (`Canon`) and its fingerprint.
 //!
+//! Widget types with nested config groups (systemmonitor) use flat keys `Group/Sub|key` (root keys
+//! `|key`) with plain string values, see `readNested` in `sync.js`. The `|` marks them: the key
+//! tables below (launcher lists, known defaults, ignored keys) never apply to such keys.
+//!
 //! The canonicalisation rules must stay identical to `canonOf`/`fpOf` in `sync.js`; the
 //! parity tests compare both implementations on fixtures produced by the script.
 
@@ -25,6 +29,12 @@ const KNOWN_DEFAULTS: [(&str, &str); 3] = [
 /// kickoff's one-time favorites migration marker. Matched by key name only, like [`KNOWN_DEFAULTS`].
 const IGNORED_KEYS: [&str; 1] = ["favoritesPortedToKAstats"];
 
+/// True for the flat key of a nested config group (`Group/Sub|key`, root keys `|key`). No `[General]`
+/// key contains `|`; same test as `isNestedKey` in `sync.js`.
+pub fn is_nested_key(key: &str) -> bool {
+    key.contains('|')
+}
+
 /// A config value: a scalar string or a list of strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -48,7 +58,8 @@ impl Entry {
     /// URLs normalised; a known default (see [`KNOWN_DEFAULTS`]) and an ignored key (see [`IGNORED_KEYS`]) become empty. An empty result
     /// means "empty, missing or default".
     fn canon_values(&self, key: &str) -> Vec<String> {
-        if IGNORED_KEYS.contains(&key) {
+        let nested = is_nested_key(key);
+        if !nested && IGNORED_KEYS.contains(&key) {
             return Vec::new();
         }
         let mut values = match &self.v {
@@ -56,7 +67,7 @@ impl Entry {
             Value::Scalar(s) if s.is_empty() => Vec::new(),
             Value::Scalar(s) => vec![s.clone()],
         };
-        if LAUNCHER_LISTS.contains(&key) {
+        if !nested && LAUNCHER_LISTS.contains(&key) {
             for v in &mut values {
                 *v = normalize_launcher(v);
             }
@@ -64,7 +75,8 @@ impl Entry {
         if self.list && self.set {
             values.sort();
         }
-        if let [only] = values.as_slice()
+        if !nested
+            && let [only] = values.as_slice()
             && KNOWN_DEFAULTS.contains(&(key, only.as_str()))
         {
             values.clear();
@@ -345,6 +357,75 @@ mod tests {
         let canon = c.canon();
         assert_eq!(canon.0["launchers"], ["applications:a.desktop"]);
         assert_eq!(canon.0["other"], ["applications:a.desktop?iconData=1"]);
+    }
+
+    #[test]
+    fn nested_keys_are_plain_scalars() {
+        let c = config(vec![
+            ("Appearance|chartFace", scalar("org.kde.ksysguard.textonly")),
+            ("Appearance|title", scalar("")),
+            (
+                "Sensors|highPrioritySensorIds",
+                scalar(r#"["cpu/all/usage","cpu/all/averageTemperature"]"#),
+            ),
+            ("SensorColors|cpu/all/usage", scalar("61,174,233")),
+            (
+                "org.kde.ksysguard.textonly/General|groupByTotal",
+                scalar("true"),
+            ),
+            ("|someRootKey", scalar("1")),
+        ]);
+        let canon = c.canon();
+        // empty string == missing, a comma is no list, the JSON string stays untouched
+        assert_eq!(canon.0.len(), 5);
+        assert!(!canon.0.contains_key("Appearance|title"));
+        assert_eq!(
+            canon.0["Sensors|highPrioritySensorIds"],
+            [r#"["cpu/all/usage","cpu/all/averageTemperature"]"#]
+        );
+        assert_eq!(canon.0["SensorColors|cpu/all/usage"], ["61,174,233"]);
+        assert_eq!(
+            canon.fp(),
+            r#"{"Appearance|chartFace":["org.kde.ksysguard.textonly"],"SensorColors|cpu/all/usage":["61,174,233"],"Sensors|highPrioritySensorIds":["[\"cpu/all/usage\",\"cpu/all/averageTemperature\"]"],"org.kde.ksysguard.textonly/General|groupByTotal":["true"],"|someRootKey":["1"]}"#
+        );
+    }
+
+    #[test]
+    fn key_tables_never_apply_to_nested_keys() {
+        // the same names as the table keys, but inside a group: plain scalars
+        let c = config(vec![
+            (
+                "Appearance|launchers",
+                scalar("applications:a.desktop?iconData=1"),
+            ),
+            ("Appearance|showOnlyMinimized", scalar("false")),
+            ("Appearance|sortingStrategy", scalar("1")),
+            ("Appearance|favoritesPortedToKAstats", scalar("true")),
+            ("Appearance|extraItems", list(true, &["b", "a"])),
+            ("|launchers", scalar("[b,a]\nx")),
+        ]);
+        let canon = c.canon();
+        assert_eq!(canon.0.len(), 6);
+        assert_eq!(
+            canon.0["Appearance|launchers"],
+            ["applications:a.desktop?iconData=1"]
+        );
+        assert_eq!(canon.0["Appearance|showOnlyMinimized"], ["false"]);
+        assert_eq!(canon.0["Appearance|sortingStrategy"], ["1"]);
+        assert_eq!(canon.0["Appearance|favoritesPortedToKAstats"], ["true"]);
+        assert_eq!(canon.0["|launchers"], ["[b,a]\nx"]);
+        // the table keys without a group still behave as before
+        let plain = config(vec![("showOnlyMinimized", scalar("false"))]).canon();
+        assert!(plain.0.is_empty());
+    }
+
+    #[test]
+    fn nested_key_detection() {
+        assert!(is_nested_key("Appearance|chartFace"));
+        assert!(is_nested_key("|popupWidth"));
+        assert!(is_nested_key("FaceGrid/Appearance|chartFace"));
+        assert!(!is_nested_key("launchers"));
+        assert!(!is_nested_key("SensorColors"));
     }
 
     #[test]

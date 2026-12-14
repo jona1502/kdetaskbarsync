@@ -210,6 +210,10 @@ pub struct WidgetResult {
     /// Keys that differ but cannot be written (master lacks a scalar the target has).
     #[serde(default)]
     pub unresolved_keys: Option<Vec<String>>,
+    /// Nested keys that had to be rewritten after the first write (e.g. `Appearance|chartFace`,
+    /// which a write to `FaceGrid/Appearance|chartFace` overwrites); only for nested widget types.
+    #[serde(default)]
+    pub repaired_keys: Option<Vec<String>>,
     /// Script exception text for `error`.
     #[serde(default)]
     pub error: Option<String>,
@@ -504,6 +508,8 @@ mod tests {
     const LIVE_V2: &str = include_str!("../tests/fixtures/status_v2_live.json");
     /// Output of `scripts/mock_eval.js` on `mock_scenario.json`: covers launcher normalisation.
     const SYNTHETIC_V2: &str = include_str!("../tests/fixtures/status_v2_synthetic.json");
+    /// Output of `scripts/mock_eval.js` with `WATCH_NESTED` on `mock_nested_scenario.json`: systemmonitor widgets with nested keys.
+    const NESTED_V2: &str = include_str!("../tests/fixtures/status_v2_nested.json");
 
     fn find<'a>(r: &'a Report, panel: u32, ty: &str) -> &'a WidgetResult {
         r.results
@@ -571,6 +577,67 @@ mod tests {
         assert_eq!(
             rows[0].launcher.map(|w| w.widget_type.as_str()),
             Some("org.kde.plasma.kickoff")
+        );
+    }
+
+    #[test]
+    fn nested_systemmonitor_results_parse_and_keep_canon_parity() {
+        // the launcher/default/ignored tables must not hit nested keys named like table keys (widget 14)
+        assert_eq!(assert_canon_parity(NESTED_V2), 6);
+        let r = Report::parse(NESTED_V2).expect("parses");
+        let sm = |id: u32| {
+            r.results
+                .iter()
+                .find(|w| w.widget == Some(id))
+                .expect("widget present")
+        };
+        assert_eq!(sm(12).widget_type, "org.kde.plasma.systemmonitor");
+        assert_eq!(sm(12).status, Status::InSync);
+        assert_eq!(sm(13).status, Status::Differs);
+        assert!(sm(13).needs_sync());
+        assert!(sm(13).repaired_keys.is_none());
+        let config = sm(12).config.as_ref().expect("config");
+        assert!(
+            config
+                .keys
+                .contains(&"SensorColors|cpu/all/usage".to_string())
+        );
+        assert!(
+            config
+                .keys
+                .contains(&"org.kde.ksysguard.textonly/General|groupByTotal".to_string())
+        );
+        let ram = sm(14).canon.as_ref().expect("canon");
+        assert_eq!(
+            ram.0["Appearance|launchers"],
+            ["applications:a.desktop?iconData=1"]
+        );
+        assert_eq!(ram.0["Appearance|extraItems"], ["b,a"]);
+        assert!(ram.0.contains_key("Appearance|favoritesPortedToKAstats"));
+        assert!(!ram.0.keys().any(|k| k.contains("ConfigDialog")));
+        // systemmonitor results fill no table slot of the panel rows
+        let rows = r.panel_rows();
+        assert!(rows.iter().all(|row| {
+            row.taskbar
+                .is_none_or(|w| w.widget_type.ends_with("icontasks"))
+        }));
+        assert!(
+            rows.iter()
+                .all(|row| row.tray.is_none() && row.launcher.is_none())
+        );
+    }
+
+    #[test]
+    fn parses_repaired_keys() {
+        let json = r#"{"mode":"sync","plasma":"6.8.4","baseline":"desired","master":null,"primary":null,"results":[{"panel":20,"screen":1,"type":"org.kde.plasma.systemmonitor","widget":22,"status":"differs","changedKeys":["Appearance|chartFace"],"repairedKeys":["Appearance|chartFace"],"unresolvedKeys":["Stale|x"],"verifiedInSync":true}],"skipped":[],"errors":[]}"#;
+        let r = Report::parse(json).expect("parses");
+        assert_eq!(
+            r.results[0].repaired_keys.as_deref(),
+            Some(&["Appearance|chartFace".to_string()][..])
+        );
+        assert_eq!(
+            r.results[0].unresolved_keys.as_deref().map(<[String]>::len),
+            Some(1)
         );
     }
 
