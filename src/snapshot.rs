@@ -45,6 +45,10 @@ pub struct KeyEntry {
     pub members: Vec<u32>,
     /// Unix seconds of the last change to `canonical` or `members`.
     pub updated: u64,
+    /// Widget ids that the sync itself created for this key (always also in `members`). Only
+    /// these may be removed again later. Absent in files written before widgets were created.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -195,20 +199,45 @@ impl Snapshot {
     /// Set canonical config and members for a logical key `type#n`. The `updated`
     /// timestamp only moves when something actually changed.
     pub fn set_entry(&mut self, key: &str, canonical: Value, members: Vec<u32>) {
-        if let Some(e) = self.keys.get(key)
-            && e.canonical == canonical
-            && e.members == members
-        {
-            return;
-        }
+        let created = match self.keys.get(key) {
+            Some(e) if e.canonical == canonical && e.members == members => return,
+            Some(e) => e.created.clone(),
+            None => Vec::new(),
+        };
         self.keys.insert(
             key.to_string(),
             KeyEntry {
                 canonical,
                 members,
                 updated: now_secs(),
+                created,
             },
         );
+    }
+
+    /// Records widgets the sync created for `key`: they become members and are remembered in
+    /// `created`. Returns false (and records nothing) if the key has no entry yet.
+    pub fn record_created(&mut self, key: &str, ids: &[u32]) -> bool {
+        let Some(entry) = self.keys.get_mut(key) else {
+            return false;
+        };
+        let mut changed = false;
+        for id in ids {
+            if !entry.created.contains(id) {
+                entry.created.push(*id);
+                changed = true;
+            }
+            if !entry.members.contains(id) {
+                entry.members.push(*id);
+                changed = true;
+            }
+        }
+        if changed {
+            entry.created.sort_unstable();
+            entry.members.sort_unstable();
+            entry.updated = now_secs();
+        }
+        true
     }
 
     #[cfg(test)]
@@ -383,6 +412,41 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn created_ids_are_recorded_kept_and_optional_in_the_file() {
+        let dir = temp_dir("created");
+        let path = dir.join("snapshot.json");
+        let t = "org.kde.plasma.systemmonitor#0";
+        let mut s = Snapshot::default();
+        s.set_entry(t, json!({"keys": []}), vec![12]);
+        s.save_to(&path).unwrap();
+        // nothing created: the file has no "created" key at all (older files load the same)
+        assert!(!fs::read_to_string(&path).unwrap().contains("created"));
+        assert!(
+            Snapshot::load_from(&path)
+                .0
+                .entry(t)
+                .unwrap()
+                .created
+                .is_empty()
+        );
+
+        assert!(s.record_created(t, &[42, 45]));
+        assert!(!s.record_created("unknown#0", &[1]));
+        assert_eq!(s.entry(t).unwrap().created, [42, 45]);
+        assert_eq!(s.entry(t).unwrap().members, [12, 42, 45]);
+        // recording twice changes nothing
+        let before = s.clone();
+        assert!(s.record_created(t, &[45]));
+        assert_eq!(s, before);
+        // a new planned member list keeps the created ids
+        s.set_entry(t, json!({"keys": []}), vec![12, 42, 45, 50]);
+        assert_eq!(s.entry(t).unwrap().created, [42, 45]);
+        s.save_to(&path).unwrap();
+        assert_eq!(Snapshot::load_from(&path).0, s);
         let _ = fs::remove_dir_all(&dir);
     }
 

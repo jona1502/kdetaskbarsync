@@ -5,9 +5,13 @@
 // Scenario: { "version": "6.8.4", "panels": [ { "id": 1, "screen": 0, "widgets": [ { "id": 2, "type": "...", "config": { "key": "string" | ["list"] } } ] } ] }
 // Optional "index" per widget = layout position (w.index); defaults to the position in "widgets", so widgets() order (by id) can differ from layout order.
 // Nested config (systemmonitor): widgets may also carry "rootKeys" and "groups" (tree of { keys, groups }); General is the "config" map.
+// panel.addWidget(type) creates a widget (new id above all existing ones, index -1 = not in the layout yet; systemmonitor starts with
+// CurrentPreset and Appearance|chartFace = piechart like in Plasma). Setting w.index inserts the widget into its panel's layout at that
+// position (others shift) or moves it there. A panel with "failAdd": "<message>" throws that message from addWidget.
 // Prints the script's single JSON line; --dump also prints each widget's final config to stderr.
 // SYNC_JS=<file> runs another version of the script (e.g. `git show origin/main:src/sync.js`).
-// Also usable as a module: run(scenario, prelude) -> { result, store, trees, writes }  (see mock_selftest.js).
+// Also usable as a module: run(scenario, prelude) -> { result, store, trees, writes, layouts, added }  (see mock_selftest.js);
+// layouts: panel id -> widget ids in layout order, added: ids created by addWidget, final: the end state as a scenario (feed it to run() again).
 "use strict";
 const fs = require("fs"), path = require("path"), vm = require("vm");
 
@@ -22,13 +26,23 @@ function run(scenario, prelude) {
         for (const g of Object.keys((n && n.groups) || {})) node.groups[g] = mkNode(n.groups[g]);
         return node;
     }
-    function mkWidget(wd, defaultIndex) {
+    const added = [];   // ids created by addWidget
+    // `siblings` is the panel's widget array (shared, so setting an index can reorder the layout)
+    function mkWidget(wd, defaultIndex, siblings) {
         const root = mkNode({ keys: wd.rootKeys, groups: wd.groups });
         root.groups.General = { keys: JSON.parse(JSON.stringify(wd.config || {})), groups: {} };
         store[wd.id] = root.groups.General.keys;
         trees[wd.id] = root;
+        let index = wd.index === undefined ? defaultIndex : wd.index;
         const w = {
-            id: wd.id, type: wd.type, index: wd.index === undefined ? defaultIndex : wd.index, currentConfigGroup: [],
+            id: wd.id, type: wd.type, currentConfigGroup: [],
+            get index() { return index; },
+            set index(i) {   // insert into / move within the layout of the panel; the others shift
+                const inLayout = siblings.filter(x => x !== w && x.index >= 0).sort((a, b) => a.index - b.index);
+                inLayout.splice(Math.max(0, Math.min(Number(i), inLayout.length)), 0, w);
+                inLayout.forEach((x, n) => x.setIndex(n));
+            },
+            setIndex(i) { index = i; },
             node(create) {   // the node of currentConfigGroup (null if it does not exist and create is false)
                 let n = root;
                 for (const g of w.currentConfigGroup) {
@@ -60,14 +74,32 @@ function run(scenario, prelude) {
         };
         return w;
     }
+    let nextId = 1 + Math.max(0, ...scenario.panels.flatMap(pd => pd.widgets.map(wd => wd.id)));
     const panelObjs = scenario.panels.map(pd => {
-        const ws = pd.widgets.map((wd, i) => mkWidget(wd, i));   // layout position defaults to the position in the scenario
-        return { id: pd.id, screen: pd.screen, widgets: () => ws };
+        const ws = [];
+        pd.widgets.forEach((wd, i) => ws.push(mkWidget(wd, i, ws)));   // layout position defaults to the position in the scenario
+        return {
+            id: pd.id, screen: pd.screen, widgets: () => ws.slice(),
+            addWidget(type) {
+                if (pd.failAdd) throw new Error(pd.failAdd);
+                const wd = { id: nextId++, type, index: -1 };
+                if (type === "org.kde.plasma.systemmonitor") { wd.rootKeys = { CurrentPreset: type }; wd.groups = { Appearance: { keys: { chartFace: "org.kde.ksysguard.piechart" } } }; }
+                const w = mkWidget(wd, -1, ws);
+                ws.push(w); added.push(w.id);
+                return w;
+            },
+        };
     });
     let out = null;
     const sandbox = { panels: () => panelObjs, applicationVersion: scenario.version || "mock", print: s => { out = s; } };
     vm.runInNewContext(prelude + "\n" + src, sandbox);
-    return { result: JSON.parse(out), raw: out, store: JSON.parse(JSON.stringify(store)), trees: JSON.parse(JSON.stringify(trees)), writes: JSON.parse(JSON.stringify(writes)) };   // cloned: arrays written by the script live in another realm
+    const layouts = {};
+    for (const p of panelObjs) layouts[p.id] = p.widgets().filter(w => w.index >= 0).sort((a, b) => a.index - b.index).map(w => w.id);
+    const final = { version: scenario.version || "mock", panels: panelObjs.map(p => ({ id: p.id, screen: p.screen, widgets: p.widgets().sort((a, b) => (a.index < 0) - (b.index < 0) || a.index - b.index || a.id - b.id).map(w => {
+        const groups = Object.assign({}, trees[w.id].groups); delete groups.General;
+        return JSON.parse(JSON.stringify({ id: w.id, type: w.type, index: w.index, config: store[w.id], rootKeys: trees[w.id].keys, groups }));
+    }) })) };
+    return { result: JSON.parse(out), raw: out, store: JSON.parse(JSON.stringify(store)), trees: JSON.parse(JSON.stringify(trees)), writes: JSON.parse(JSON.stringify(writes)), layouts, added, final };   // cloned: arrays written by the script live in another realm
 }
 module.exports = { run };
 
