@@ -198,7 +198,7 @@ Entscheidungen:
 
 Tasks:
 - [x] `src/update.rs`: Abruf, Parsing, Versionsvergleich, Installationsart
-- [ ] Update-Felder in `state.rs`
+- [x] Update-Felder in `state.rs`
 - [ ] Update-Thread mit manuellem Auslöser
 - [ ] UI: Tray-Eintrag, Banner, Schalter „Auf Updates prüfen“
 - [ ] Desktop-Benachrichtigung (einmal pro Version)
