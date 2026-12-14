@@ -149,8 +149,12 @@ fn js_literal<T: serde::Serialize>(value: &T) -> Result<String, serde_json::Erro
         .replace("</", "<\\/"))
 }
 
+/// Last prelude line: also watch the nested widget types (systemmonitor). Safe because the
+/// planner and `DESIRED` are keyed by logical key `type#n`, so instances are never equalised.
+const WATCH_NESTED_LINE: &str = "var WATCH_NESTED = true;\n";
+
 /// Builds the full script: the `var MODE` line, the optional `DESIRED`/`EXPECT`/`TARGETS`
-/// lines (one line each), then `sync.js`.
+/// lines (one line each), `var WATCH_NESTED = true;`, then `sync.js`.
 fn build_script(mode: Mode, input: &ScriptInput) -> Result<String, serde_json::Error> {
     let mut script = format!("var MODE = \"{}\";\n", mode.as_str());
     if let Some(desired) = &input.desired {
@@ -162,6 +166,7 @@ fn build_script(mode: Mode, input: &ScriptInput) -> Result<String, serde_json::E
     if let Some(targets) = &input.targets {
         script.push_str(&format!("var TARGETS = {};\n", js_literal(targets)?));
     }
+    script.push_str(WATCH_NESTED_LINE);
     script.push_str(SYNC_JS);
     Ok(script)
 }
@@ -907,7 +912,18 @@ mod tests {
         assert!(status.ends_with(SYNC_JS));
         let sync = build(Mode::Sync, &none);
         assert!(sync.starts_with("var MODE = \"sync\";\n"));
-        assert!(sync[sync.find('\n').unwrap_or(0) + 1..] == *SYNC_JS);
+        assert!(
+            sync[sync.find('\n').unwrap_or(0) + 1..] == *format!("{WATCH_NESTED_LINE}{SYNC_JS}")
+        );
+    }
+
+    #[test]
+    fn every_mode_watches_the_nested_types() {
+        for mode in [Mode::Status, Mode::Sync, Mode::Fp] {
+            let script = build(mode, &ScriptInput::default());
+            let prelude = &script[..script.len() - SYNC_JS.len()];
+            assert!(prelude.ends_with("var WATCH_NESTED = true;\n"), "{mode:?}");
+        }
     }
 
     fn one_desired(value: &str) -> Desired {
