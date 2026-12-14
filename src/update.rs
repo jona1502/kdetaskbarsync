@@ -44,6 +44,62 @@ pub fn current_version() -> Option<Version> {
     parse_version(env!("CARGO_PKG_VERSION"))
 }
 
+/// Only releases hosted in this repository are trusted.
+const URL_PREFIX: &str = "https://github.com/jona1502/kdetaskbarsync/";
+
+/// The interesting parts of a GitHub release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub tag: String,
+    pub version: Version,
+    pub url: String,
+    pub body: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RawRelease {
+    tag_name: String,
+    html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+}
+
+/// Parses the JSON of the GitHub "latest release" API.
+///
+/// Drafts and pre-releases are rejected with an error (the `latest` endpoint never returns
+/// them, so this is only a safety net). A `null` body becomes an empty string. The URL must
+/// point into this repository, and the tag must be a plain `major.minor.patch` version.
+pub fn parse_release(json: &str) -> Result<Release, String> {
+    let raw: RawRelease =
+        serde_json::from_str(json).map_err(|e| format!("invalid release JSON: {e}"))?;
+    if raw.draft || raw.prerelease {
+        return Err(format!(
+            "release {} is a draft or pre-release",
+            raw.tag_name
+        ));
+    }
+    if !raw.html_url.starts_with(URL_PREFIX) {
+        return Err(format!("unexpected release URL: {}", raw.html_url));
+    }
+    let version = parse_version(&raw.tag_name)
+        .ok_or_else(|| format!("unrecognised release tag: {}", raw.tag_name))?;
+    Ok(Release {
+        tag: raw.tag_name,
+        version,
+        url: raw.html_url,
+        body: raw.body.unwrap_or_default(),
+    })
+}
+
+/// True when the release is strictly newer than `current`.
+pub fn newer_than(release: &Release, current: Version) -> bool {
+    release.version > current
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,5 +136,48 @@ mod tests {
     #[test]
     fn current_version_parses() {
         assert!(current_version().is_some());
+    }
+
+    const FIXTURE: &str = include_str!("../tests/fixtures/release_latest.json");
+
+    #[test]
+    fn parses_release_fixture() {
+        let r = parse_release(FIXTURE).expect("fixture parses");
+        assert_eq!(r.tag, "v0.3.0");
+        assert_eq!(r.version, v(0, 3, 0));
+        assert!(r.url.starts_with(URL_PREFIX));
+        assert!(r.body.contains("Changelog"));
+        assert!(newer_than(&r, v(0, 2, 0)));
+        assert!(!newer_than(&r, v(0, 3, 0)));
+        assert!(!newer_than(&r, v(0, 10, 0)));
+    }
+
+    fn with(field: &str, value: &str) -> String {
+        let mut json: serde_json::Value = serde_json::from_str(FIXTURE).expect("valid fixture");
+        json[field] = serde_json::from_str(value).expect("valid value");
+        json.to_string()
+    }
+
+    #[test]
+    fn null_body_becomes_empty() {
+        let r = parse_release(&with("body", "null")).expect("parses");
+        assert_eq!(r.body, "");
+    }
+
+    #[test]
+    fn rejects_foreign_url() {
+        let json = with(
+            "html_url",
+            "\"https://evil.example/jona1502/kdetaskbarsync/\"",
+        );
+        assert!(parse_release(&json).is_err());
+    }
+
+    #[test]
+    fn rejects_prerelease_draft_and_bad_tag() {
+        assert!(parse_release(&with("prerelease", "true")).is_err());
+        assert!(parse_release(&with("draft", "true")).is_err());
+        assert!(parse_release(&with("tag_name", "\"v0.3.0-rc1\"")).is_err());
+        assert!(parse_release("not json").is_err());
     }
 }
