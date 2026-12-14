@@ -285,4 +285,42 @@ mod tests {
         assert_eq!(names, vec![std::ffi::OsString::from("state")]);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn old_file_without_update_keys_gets_update_defaults() {
+        let st = State::parse("auto_sync=false\nsource_mode=primary\npoll_ms=1000\n");
+        assert!(st.update_check);
+        assert_eq!(st.ignored_version, None);
+        assert_eq!(st.last_check, 0);
+    }
+
+    #[test]
+    fn roundtrip_update_keys() {
+        let dir = temp_dir("updatekeys");
+        let path = dir.join("state");
+        for ignored in [None, Some("v0.3.0".to_string())] {
+            let st = State {
+                update_check: false,
+                ignored_version: ignored,
+                last_check: 1_765_000_000,
+                ..State::default()
+            };
+            st.save_to(&path).unwrap();
+            assert_eq!(State::load_from(&path), st);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_update_keys_fall_back_to_defaults() {
+        let st = State::parse(
+            "update_check=maybe\nlast_check=-1\nignored_version=v1 beta\nauto_sync=false\n",
+        );
+        assert!(st.update_check);
+        assert_eq!(st.last_check, 0);
+        assert_eq!(st.ignored_version, None);
+        assert!(!st.auto_sync);
+        assert_eq!(State::parse("last_check=abc\n").last_check, 0);
+        assert_eq!(State::parse("ignored_version=\n").ignored_version, None);
+    }
 }
