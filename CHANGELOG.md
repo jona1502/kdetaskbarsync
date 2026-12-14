@@ -2,6 +2,14 @@
 
 Alle wichtigen Änderungen an diesem Projekt. Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/).
 
+## [Unreleased]
+
+### Hinzugefügt
+
+- Update-Check gegen die GitHub-Releases mit Banner im Fenster, Tray-Eintrag und Desktop-Benachrichtigung (einmal pro Version). Abschaltbar, Version ignorierbar.
+- Responsives Fenster.
+- Grundlage für den Sync der Systemmonitor-Widgets: verschachtelte Config-Gruppen, Schlüssel je Instanz (`type#n`), Snapshot v2.
+
 ## [0.2.0] – 2026-12-11
 
 ### Hinzugefügt

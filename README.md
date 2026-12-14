@@ -32,6 +32,7 @@ kdetaskbarsync --version
 - KDE Plasma 6 (getestet mit 6.8.4)
 - Wayland-Session (das Fenster nutzt nur das Wayland-Backend von Slint)
 - Rust stable zum Bauen
+- `curl` (nur für den Update-Check, siehe unten)
 
 ## Installation
 
@@ -66,6 +67,18 @@ sudo pacman -R kdetaskbarsync
 Autostart schaltest du im Fenster mit „Mit Plasma starten“ ein.
 
 Das Icon (Sync-Ring um eine kleine Taskleiste) liegt unter `assets/icons/`. Das Paket installiert es nach `/usr/share/icons/hicolor/scalable/`. Das Tray-Icon (aktiv und pausiert mit orangem Pause-Badge) bringt die Binary selbst mit und legt es beim Start in `$XDG_RUNTIME_DIR/kdetaskbarsync/icons` ab, es funktioniert also auch ohne Paketinstallation.
+
+## Update-Check
+
+Die App fragt per `curl` das neueste GitHub-Release ab (`https://api.github.com/repos/jona1502/kdetaskbarsync/releases/latest`): 60 s nach dem Start, danach alle 24 h. Gesendet wird nur eine einfache Anfrage mit dem User-Agent `kdetaskbarsync`, es gibt keine Telemetrie.
+
+Die App installiert nie selbst etwas. Installationen unter `/usr` (pacman) fasst sie nicht an: Das Fenster zeigt den Hinweis, das Release-Paket mit `pacman -U` zu installieren. Bei selbst gebauten Installationen lautet der Hinweis, neu zu bauen.
+
+Ist eine neuere Version da, erscheint im Fenster ein Banner mit „Ansehen“ und „Ignorieren“, dazu ein Eintrag im Tray-Menü und pro Version eine Desktop-Benachrichtigung. Der Schalter „Auf Updates prüfen“ schaltet die Prüfung ab, der Button „Nach Updates suchen“ löst sie sofort aus.
+
+`curl` muss zur Laufzeit installiert sein. Fehlt es oder ist man offline, schlägt die Prüfung still fehl (nur Log).
+
+Zustand in `~/.config/kdetaskbarsync/state`: `update_check`, `ignored_version`, `last_check`, `notified_version`.
 
 ## Funktionsweise
 

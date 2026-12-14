@@ -116,7 +116,9 @@ src/
   instance.rs   Einzelinstanz über den D-Bus-Namen io.github.jona1502.KdeTaskbarSync
   autostart.rs  .desktop-Eintrag anlegen/entfernen
   state.rs      Auto-Sync-Zustand speichern
-  update.rs     Update-Check gegen GitHub-Releases (geplant, Phase 7)
+  update.rs     Update-Check gegen GitHub-Releases
+  updater.rs    Update-Thread und Status
+  notify.rs     Desktop-Benachrichtigung
 ui/
   main.slint    Fenster
 ```
@@ -202,7 +204,7 @@ Tasks:
 - [x] Update-Thread mit manuellem Auslöser
 - [x] UI: Tray-Eintrag, Banner, Schalter „Auf Updates prüfen“
 - [x] Desktop-Benachrichtigung (einmal pro Version)
-- [ ] Doku
+- [x] Doku
 - [ ] Optional: Release-Binary und Selbst-Update
 
 ## Offene Punkte / Risiken
