@@ -6,7 +6,7 @@
 use std::time::{Duration, SystemTime};
 
 use crate::app::{AppEvent, FLIP_FLOP_PREFIX};
-use crate::plasma::{Report, Status, WidgetResult};
+use crate::plasma::{PanelRow, Report, Status, WidgetResult};
 use crate::state::SourceMode;
 use crate::ui::{CellState, RowView, UpdateView, ViewState};
 use crate::update::InstallMethod;
@@ -29,17 +29,88 @@ pub fn cell_state(result: Option<&WidgetResult>) -> CellState {
     }
 }
 
+/// The aggregated "monitor" cell of a panel: all system monitor instances in one state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorSummary {
+    /// Worst state across the instances; `Missing` if the panel has none and none is expected.
+    pub state: CellState,
+    /// Number of instances (planned ones that do not exist yet included).
+    pub total: usize,
+    /// Instances that differ (or fail, for `Error`); 0 for the other states.
+    pub bad: usize,
+}
+
+impl MonitorSummary {
+    /// German cell text; `source` is the word for the source panel ("Quelle" in the window).
+    pub fn text(&self, source: &str) -> String {
+        let (total, bad) = (self.total, self.bad);
+        match self.state {
+            CellState::Missing => "–".to_string(),
+            CellState::Master if total > 1 => format!("{source} ({total})"),
+            CellState::Master => source.to_string(),
+            CellState::InSync if total > 1 => format!("✓ {total} synchron"),
+            CellState::InSync => "✓ synchron".to_string(),
+            CellState::Differs if total > 1 && bad == 1 => {
+                format!("⚠ 1 von {total} weicht ab")
+            }
+            CellState::Differs if total > 1 => format!("⚠ {bad} von {total} weichen ab"),
+            CellState::Differs => "⚠ weicht ab".to_string(),
+            CellState::Error if total > 1 => format!("✗ {bad} von {total} Fehler"),
+            CellState::Error => "✗ Fehler".to_string(),
+        }
+    }
+}
+
+/// Summarises the system monitor widgets of a panel. A `missing` result counts as differing
+/// (the sync creates it); a difference that only consists of unresolved keys does not, because
+/// a sync cannot change it (same rule as [`WidgetResult::needs_sync`]). Like the other columns,
+/// "source" is only shown for the status `master` (legacy mode), never derived from the panel.
+pub fn monitor_summary(row: &PanelRow<'_>) -> MonitorSummary {
+    let monitors: Vec<&WidgetResult> = row
+        .monitors
+        .iter()
+        .copied()
+        .filter(|w| w.status != Status::NoBaseline)
+        .collect();
+    let total = monitors.len();
+    let errors = monitors
+        .iter()
+        .filter(|w| w.status == Status::Error)
+        .count();
+    let differing = monitors
+        .iter()
+        .filter(|w| w.status == Status::Missing || w.needs_sync())
+        .count();
+    let (state, bad) = if total == 0 {
+        (CellState::Missing, 0)
+    } else if errors > 0 {
+        (CellState::Error, errors)
+    } else if differing > 0 {
+        (CellState::Differs, differing)
+    } else if monitors.iter().all(|w| w.status == Status::Master) {
+        (CellState::Master, 0)
+    } else {
+        (CellState::InSync, 0)
+    };
+    MonitorSummary { state, total, bad }
+}
+
 /// One table row per panel.
 pub fn rows(report: &Report) -> Vec<RowView> {
     report
         .panel_rows()
         .into_iter()
-        .map(|row| RowView {
-            panel: row.panel.to_string(),
-            screen: row.screen.to_string(),
-            taskbar: cell_state(row.taskbar),
-            tray: cell_state(row.tray),
-            launcher: cell_state(row.launcher),
+        .map(|row| {
+            let monitor = monitor_summary(&row);
+            RowView {
+                panel: row.panel.to_string(),
+                screen: row.screen.to_string(),
+                taskbar: cell_state(row.taskbar),
+                tray: cell_state(row.tray),
+                launcher: cell_state(row.launcher),
+                monitor: monitor.state,
+                monitor_text: monitor.text("Quelle"),
+            }
         })
         .collect()
 }
@@ -347,7 +418,169 @@ mod tests {
             taskbar,
             tray,
             launcher: CellState::Missing,
+            monitor: CellState::Missing,
+            monitor_text: "–".into(),
         }
+    }
+
+    /// A report with one panel (10, the master unless `master` is false) holding the given
+    /// system monitor results `(status, diffKeys, unresolvedKeys)`.
+    fn monitor_report(master: bool, monitors: &[(&str, &[&str], &[&str])]) -> Report {
+        let results: Vec<String> = monitors
+            .iter()
+            .enumerate()
+            .map(|(i, (status, diff, unresolved))| {
+                let widget = if *status == "missing" {
+                    "null".to_string()
+                } else {
+                    (100 + i).to_string()
+                };
+                format!(
+                    r#"{{"panel":10,"screen":0,"type":"org.kde.plasma.systemmonitor","widget":{widget},"instance":{i},"status":"{status}","diffKeys":{diff:?},"unresolvedKeys":{unresolved:?}}}"#
+                )
+            })
+            .collect();
+        let master = if master {
+            r#"{"panel":10,"screen":0,"candidates":1}"#
+        } else {
+            "null"
+        };
+        report(&format!(
+            r#"{{"mode":"status","plasma":"6.8.4","master":{master},"results":[{}]}}"#,
+            results.join(",")
+        ))
+    }
+
+    fn summarize(master: bool, monitors: &[(&str, &[&str], &[&str])]) -> (MonitorSummary, String) {
+        let report = monitor_report(master, monitors);
+        let summary = monitor_summary(&report.panel_rows()[0]);
+        (summary, summary.text("Quelle"))
+    }
+
+    #[test]
+    fn monitor_cell_without_widgets_is_a_dash() {
+        let report = report(LIVE);
+        for row in report.panel_rows() {
+            let s = monitor_summary(&row);
+            assert_eq!((s.state, s.total), (CellState::Missing, 0));
+            assert_eq!(s.text("Quelle"), "–");
+        }
+        // a result that has no desired baseline does not count either
+        let (s, text) = summarize(false, &[("no_baseline", &[], &[])]);
+        assert_eq!((s.state, text.as_str()), (CellState::Missing, "–"));
+    }
+
+    #[test]
+    fn monitor_cell_in_sync_single_and_multiple() {
+        let (s, text) = summarize(false, &[("in_sync", &[], &[])]);
+        assert_eq!(s.state, CellState::InSync);
+        assert_eq!(text, "✓ synchron");
+        let three = [("in_sync", &[][..], &[][..]); 3];
+        let (s, text) = summarize(false, &three);
+        assert_eq!((s.state, s.total), (CellState::InSync, 3));
+        assert_eq!(text, "✓ 3 synchron");
+    }
+
+    #[test]
+    fn monitor_cell_counts_differing_instances() {
+        let d = &["Appearance|title"][..];
+        let (s, text) = summarize(false, &[("differs", d, &[])]);
+        assert_eq!(s.state, CellState::Differs);
+        assert_eq!(text, "⚠ weicht ab");
+        let (_, text) = summarize(
+            false,
+            &[
+                ("in_sync", &[], &[]),
+                ("differs", d, &[]),
+                ("in_sync", &[], &[]),
+            ],
+        );
+        assert_eq!(text, "⚠ 1 von 3 weicht ab");
+        let (_, text) = summarize(false, &[("differs", d, &[]), ("differs", d, &[])]);
+        assert_eq!(text, "⚠ 2 von 2 weichen ab");
+    }
+
+    #[test]
+    fn monitor_cell_ignores_unresolved_only_differences() {
+        let k = &["Appearance|showTitle"][..];
+        let (s, text) = summarize(false, &[("differs", k, k), ("in_sync", &[], &[])]);
+        assert_eq!(s.state, CellState::InSync);
+        assert_eq!(text, "✓ 2 synchron");
+        // a resolvable key next to an unresolved one still counts
+        let both = &["Appearance|showTitle", "Appearance|title"][..];
+        let (s, _) = summarize(false, &[("differs", both, k)]);
+        assert_eq!(s.state, CellState::Differs);
+    }
+
+    #[test]
+    fn monitor_cell_missing_widgets_will_be_created() {
+        let (s, text) = summarize(false, &[("missing", &[], &[])]);
+        assert_eq!((s.state, s.total, s.bad), (CellState::Differs, 1, 1));
+        assert_eq!(text, "⚠ weicht ab");
+        let (_, text) = summarize(
+            false,
+            &[
+                ("in_sync", &[], &[]),
+                ("in_sync", &[], &[]),
+                ("missing", &[], &[]),
+            ],
+        );
+        assert_eq!(text, "⚠ 1 von 3 weicht ab");
+    }
+
+    #[test]
+    fn monitor_cell_error_wins_over_differences() {
+        let d = &["Appearance|title"][..];
+        let (s, text) = summarize(false, &[("error", &[], &[])]);
+        assert_eq!(s.state, CellState::Error);
+        assert_eq!(text, "✗ Fehler");
+        let (s, text) = summarize(
+            false,
+            &[
+                ("differs", d, &[]),
+                ("error", &[], &[]),
+                ("in_sync", &[], &[]),
+            ],
+        );
+        assert_eq!((s.state, s.bad), (CellState::Error, 1));
+        assert_eq!(text, "✗ 1 von 3 Fehler");
+    }
+
+    #[test]
+    fn monitor_cell_of_the_source_panel() {
+        // like the other columns: only status `master` reads as source, not the master panel
+        let (s, text) = summarize(true, &[("in_sync", &[], &[])]);
+        assert_eq!((s.state, text.as_str()), (CellState::InSync, "✓ synchron"));
+        let three = [("in_sync", &[][..], &[][..]); 3];
+        let (_, text) = summarize(true, &three);
+        assert_eq!(text, "✓ 3 synchron");
+        let (s, text) = summarize(false, &[("master", &[], &[])]);
+        assert_eq!((s.state, text.as_str()), (CellState::Master, "Quelle"));
+        let three = [("master", &[][..], &[][..]); 3];
+        let (_, text) = summarize(false, &three);
+        assert_eq!(text, "Quelle (3)");
+        // a problem on the source panel is still shown
+        let d = &["Appearance|title"][..];
+        let (s, _) = summarize(true, &[("differs", d, &[])]);
+        assert_eq!(s.state, CellState::Differs);
+        let master = MonitorSummary {
+            state: CellState::Master,
+            total: 1,
+            bad: 0,
+        };
+        assert_eq!(master.text("Master"), "Master");
+    }
+
+    #[test]
+    fn monitor_cell_from_the_nested_fixture() {
+        let report = report(include_str!("../tests/fixtures/status_v2_nested.json"));
+        let rows = report.panel_rows();
+        // panel 10: one in sync, two differ, master panel
+        assert_eq!(
+            monitor_summary(&rows[0]).text("Quelle"),
+            "⚠ 2 von 3 weichen ab"
+        );
+        assert_eq!(monitor_summary(&rows[1]).text("Quelle"), "⚠ weicht ab");
     }
 
     fn release(tag: &str) -> crate::update::Release {

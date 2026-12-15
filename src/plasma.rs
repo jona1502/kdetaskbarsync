@@ -391,6 +391,8 @@ impl Report {
 /// Widget plugin ids that make up the "taskbar" column (either task manager flavour).
 pub const TASKBAR_TYPES: [&str; 2] = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager"];
 const TRAY_TYPE: &str = "org.kde.plasma.systemtray";
+/// Widget plugin id of the "monitor" column (all instances on a panel are summarised).
+pub const MONITOR_TYPE: &str = "org.kde.plasma.systemmonitor";
 /// Widget plugin ids that make up the "launcher" column (the start menu button, any flavour).
 const LAUNCHER_TYPES: [&str; 3] = [
     "org.kde.plasma.kickoff",
@@ -410,6 +412,8 @@ pub struct PanelRow<'a> {
     pub tray: Option<&'a WidgetResult>,
     /// Application launcher result, `None` if the master has no such widget type.
     pub launcher: Option<&'a WidgetResult>,
+    /// All system monitor results of the panel (every instance, `missing` ones included).
+    pub monitors: Vec<&'a WidgetResult>,
 }
 
 impl WidgetResult {
@@ -489,6 +493,7 @@ impl Report {
                         taskbar: None,
                         tray: None,
                         launcher: None,
+                        monitors: Vec::new(),
                     });
                     rows.len() - 1
                 }
@@ -498,6 +503,8 @@ impl Report {
                 row.taskbar = Some(w);
             } else if w.is_tray() {
                 row.tray = Some(w);
+            } else if w.widget_type == MONITOR_TYPE {
+                row.monitors.push(w);
             } else if w.is_launcher() {
                 // A panel may be listed as "missing" for a flavour that another panel uses
                 // while it carries a different one: a real widget wins over that entry.
@@ -953,6 +960,17 @@ mod tests {
         assert_eq!(rows[1].tray.map(|w| w.status), Some(Status::Differs));
         assert_eq!(rows[2].tray.map(|w| w.status), Some(Status::Missing));
         assert!(rows[3].tray.is_none());
+    }
+
+    #[test]
+    fn panel_rows_collect_every_monitor_instance() {
+        let r =
+            Report::parse(include_str!("../tests/fixtures/status_v2_nested.json")).expect("parses");
+        let rows = r.panel_rows();
+        let counts: Vec<(u32, usize)> = rows.iter().map(|r| (r.panel, r.monitors.len())).collect();
+        assert_eq!(counts, [(10, 3), (20, 1)]);
+        let instances: Vec<Option<u32>> = rows[0].monitors.iter().map(|w| w.instance).collect();
+        assert_eq!(instances, [Some(0), Some(1), Some(2)]);
     }
 
     fn build(mode: Mode, input: &ScriptInput) -> String {
