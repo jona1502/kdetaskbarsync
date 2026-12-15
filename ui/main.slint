@@ -9,13 +9,19 @@ export struct RowData {
     taskbar: CellState,
     tray: CellState,
     launcher: CellState,
+    monitor: CellState,
+    // Text of the aggregated monitor cell, e.g. "⚠ 1 von 3 weicht ab".
+    monitor-text: string,
 }
 
 // Table cell showing one CellState with a symbol and a color.
 component StateCell inherits Text {
     in property <CellState> state;
+    // Replaces the standard text of the state when not empty.
+    in property <string> label;
 
-    text: state == CellState.master ? "Quelle"
+    wrap: word-wrap;
+    text: label != "" ? label : state == CellState.master ? "Quelle"
         : state == CellState.in-sync ? "✓ synchron"
         : state == CellState.differs ? "⚠ weicht ab"
         : state == CellState.missing ? "–"
@@ -66,11 +72,19 @@ export component MainWindow inherits Window {
     callback needed-height-changed(length);
     changed needed-height => { root.needed-height-changed(root.needed-height); }
 
-    // Column widths shared by header and rows.
-    property <length> col-panel: 60px;
-    property <length> col-screen: 60px;
-    property <length> col-taskbar: 120px;
-    property <length> col-tray: 120px;
+    // Column widths shared by header and rows. Panel and screen are narrow; the four text
+    // columns share the rest, so the table fits any window width and long texts wrap.
+    // Taskbar and tray stop growing at 120px, the extra width goes to launcher and monitor.
+    property <length> col-panel: 44px;
+    property <length> col-screen: 52px;
+    property <length> col-spacing: 8px;
+    // Derived from the window width, not the scroll content (that would be a binding loop);
+    // 14px are kept free for the vertical scrollbar so it never covers the last column.
+    property <length> text-width: root.width - 32px - 14px - root.col-panel - root.col-screen - 5 * root.col-spacing;
+    property <length> col-taskbar: min(120px, max(0px, root.text-width / 4));
+    property <length> col-tray: root.col-taskbar;
+    property <length> col-launcher: max(0px, (root.text-width - 2 * root.col-taskbar) / 2);
+    property <length> col-monitor: root.col-launcher;
 
     // A window smaller than the content scrolls instead of clipping. The minimum size comes
     // from the layout, not from a hard-coded height.
@@ -132,21 +146,23 @@ export component MainWindow inherits Window {
             spacing: 4px;
 
             HorizontalLayout {
-                spacing: 8px;
+                spacing: root.col-spacing;
                 Text { text: "Panel"; width: root.col-panel; font-weight: 600; }
                 Text { text: "Screen"; width: root.col-screen; font-weight: 600; }
                 Text { text: "Taskleiste"; width: root.col-taskbar; font-weight: 600; }
                 Text { text: "Tray"; width: root.col-tray; font-weight: 600; }
-                Text { text: "Starter"; horizontal-stretch: 1; font-weight: 600; }
+                Text { text: "Starter"; width: root.col-launcher; font-weight: 600; }
+                Text { text: "Monitor"; width: root.col-monitor; font-weight: 600; }
             }
             Rectangle { height: 1px; background: Palette.border; }
             for row in root.rows: HorizontalLayout {
-                spacing: 8px;
+                spacing: root.col-spacing;
                 Text { text: row.panel; width: root.col-panel; vertical-alignment: center; }
                 Text { text: row.screen; width: root.col-screen; vertical-alignment: center; }
                 StateCell { state: row.taskbar; width: root.col-taskbar; }
                 StateCell { state: row.tray; width: root.col-tray; }
-                StateCell { state: row.launcher; horizontal-stretch: 1; }
+                StateCell { state: row.launcher; width: root.col-launcher; }
+                StateCell { state: row.monitor; label: row.monitor-text; width: root.col-monitor; }
             }
             if root.rows.length == 0: Text {
                 text: "Keine Panels gefunden";

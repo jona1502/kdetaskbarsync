@@ -19,7 +19,7 @@ mod generated {
 /// The window never grows taller than this by itself (logical pixels); beyond it scrolls.
 const MAX_AUTO_HEIGHT: f32 = 900.0;
 
-/// State of one table cell (taskbar, tray or launcher of a panel).
+/// State of one table cell (taskbar, tray, launcher or monitors of a panel).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellState {
     /// This panel is the master; it is the reference for all others.
@@ -42,6 +42,10 @@ pub struct RowView {
     pub taskbar: CellState,
     pub tray: CellState,
     pub launcher: CellState,
+    /// Aggregated state of all system monitor widgets of the panel.
+    pub monitor: CellState,
+    /// Text of the monitor cell (carries the count, e.g. "✓ 3 synchron").
+    pub monitor_text: String,
 }
 
 /// Update banner and status line of the window. Empty strings hide the element.
@@ -271,6 +275,8 @@ impl From<RowView> for generated::RowData {
             taskbar: row.taskbar.into(),
             tray: row.tray.into(),
             launcher: row.launcher.into(),
+            monitor: row.monitor.into(),
+            monitor_text: row.monitor_text.into(),
         }
     }
 }
@@ -287,6 +293,8 @@ mod tests {
             taskbar: CellState::InSync,
             tray: CellState::Differs,
             launcher: CellState::Master,
+            monitor: CellState::Differs,
+            monitor_text: "⚠ 1 von 3 weicht ab".into(),
         };
         let data = generated::RowData::from(row);
         assert_eq!(data.panel.as_str(), "104");
@@ -294,6 +302,8 @@ mod tests {
         assert_eq!(data.taskbar, generated::CellState::InSync);
         assert_eq!(data.tray, generated::CellState::Differs);
         assert_eq!(data.launcher, generated::CellState::Master);
+        assert_eq!(data.monitor, generated::CellState::Differs);
+        assert_eq!(data.monitor_text.as_str(), "⚠ 1 von 3 weicht ab");
     }
 
     #[test]

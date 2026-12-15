@@ -100,12 +100,17 @@ pub fn rows(report: &Report) -> Vec<RowView> {
     report
         .panel_rows()
         .into_iter()
-        .map(|row| RowView {
-            panel: row.panel.to_string(),
-            screen: row.screen.to_string(),
-            taskbar: cell_state(row.taskbar),
-            tray: cell_state(row.tray),
-            launcher: cell_state(row.launcher),
+        .map(|row| {
+            let monitor = monitor_summary(&row);
+            RowView {
+                panel: row.panel.to_string(),
+                screen: row.screen.to_string(),
+                taskbar: cell_state(row.taskbar),
+                tray: cell_state(row.tray),
+                launcher: cell_state(row.launcher),
+                monitor: monitor.state,
+                monitor_text: monitor.text("Quelle"),
+            }
         })
         .collect()
 }
@@ -413,6 +418,8 @@ mod tests {
             taskbar,
             tray,
             launcher: CellState::Missing,
+            monitor: CellState::Missing,
+            monitor_text: "–".into(),
         }
     }
 

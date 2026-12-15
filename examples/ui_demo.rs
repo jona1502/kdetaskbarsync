@@ -34,6 +34,7 @@ fn row(
     taskbar: CellState,
     tray: CellState,
     launcher: CellState,
+    monitor: (CellState, &str),
 ) -> RowView {
     RowView {
         panel: panel.into(),
@@ -41,6 +42,8 @@ fn row(
         taskbar,
         tray,
         launcher,
+        monitor: monitor.0,
+        monitor_text: monitor.1.into(),
     }
 }
 
@@ -54,6 +57,7 @@ fn demo_state(auto_sync: bool, autostart: bool, source_any: bool, syncs: u32) ->
                 CellState::Master,
                 CellState::Master,
                 CellState::Master,
+                (CellState::Master, "Quelle (3)"),
             ),
             row(
                 "104",
@@ -61,6 +65,7 @@ fn demo_state(auto_sync: bool, autostart: bool, source_any: bool, syncs: u32) ->
                 CellState::InSync,
                 CellState::Differs,
                 CellState::InSync,
+                (CellState::Differs, "⚠ 1 von 3 weicht ab"),
             ),
             row(
                 "79",
@@ -68,6 +73,7 @@ fn demo_state(auto_sync: bool, autostart: bool, source_any: bool, syncs: u32) ->
                 CellState::Missing,
                 CellState::Differs,
                 CellState::Differs,
+                (CellState::InSync, "✓ 3 synchron"),
             ),
             row(
                 "88",
@@ -75,6 +81,7 @@ fn demo_state(auto_sync: bool, autostart: bool, source_any: bool, syncs: u32) ->
                 CellState::Error,
                 CellState::Error,
                 CellState::Missing,
+                (CellState::Missing, "–"),
             ),
         ],
         last_sync: (syncs > 0).then(|| format!("Demo-Sync Nr. {syncs}")),
