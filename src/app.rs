@@ -13,8 +13,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{Config, Desired};
-use crate::planner::{self, Action, Add, Input, Plan, Reason, SETTLE, Source, TypePlan, key_name};
-use crate::plasma::{AddRequest, Plasma, PlasmaApi, PlasmaError, Report, ScriptInput, Status};
+use crate::planner::{
+    self, Action, Add, Input, Plan, Reason, Remove, SETTLE, Source, TypePlan, key_name,
+};
+use crate::plasma::{
+    AddRequest, Plasma, PlasmaApi, PlasmaError, RemoveRequest, Report, ScriptInput, Status,
+    split_logical_key,
+};
 use crate::snapshot::{LoadStatus, Snapshot};
 use crate::state::{SourceMode, State};
 use crate::watcher;
@@ -81,12 +86,19 @@ pub const FLIP_FLOP_PREFIX: &str = "Sync schwingt";
 pub struct Timing {
     /// Delays between connection/call retries; the last one repeats.
     pub backoff: Vec<Duration>,
+    /// Pause between two looks at the status after a removal: plasmashell still lists a removed
+    /// widget (and its old layout) for a moment (docs/systemmonitor-findings.md).
+    pub remove_settle: Duration,
+    /// How often the status is read again while a removed widget is still listed.
+    pub remove_checks: u32,
 }
 
 impl Default for Timing {
     fn default() -> Self {
         Timing {
             backoff: [1, 2, 5, 10].map(Duration::from_secs).to_vec(),
+            remove_settle: Duration::from_millis(250),
+            remove_checks: 12,
         }
     }
 }
@@ -220,6 +232,7 @@ where
         move |e| sink.borrow_mut().push(e),
         Timing {
             backoff: vec![Duration::from_millis(1)],
+            ..Timing::default()
         },
     );
     // Failures were reported as events.
@@ -276,8 +289,8 @@ fn writes(tp: &TypePlan) -> bool {
 
 /// One script call for all syncing types: merged desired states, CAS fingerprints and panels,
 /// plus the widgets to create (their config is the desired state of their key, their panel is
-/// a target).
-fn script_input(syncing: &[&TypePlan], adds: &[&Add]) -> ScriptInput {
+/// a target) and the ones to remove (their panel is a target too).
+fn script_input(syncing: &[&TypePlan], adds: &[&Add], removes: &[&Remove]) -> ScriptInput {
     let mut desired = Desired::new();
     let mut expect = BTreeMap::new();
     let mut panels = BTreeSet::new();
@@ -294,11 +307,21 @@ fn script_input(syncing: &[&TypePlan], adds: &[&Add]) -> ScriptInput {
             .or_insert_with(|| add.desired.clone());
         panels.insert(add.panel);
     }
+    panels.extend(removes.iter().map(|r| r.panel));
     ScriptInput {
         desired: Some(desired),
         expect: Some(expect),
         targets: Some(panels.into_iter().collect()),
-        remove: None,
+        remove: (!removes.is_empty()).then(|| {
+            removes
+                .iter()
+                .map(|r| RemoveRequest {
+                    panel: r.panel,
+                    widget: r.widget,
+                    key: r.key.clone(),
+                })
+                .collect()
+        }),
         add: (!adds.is_empty()).then(|| {
             adds.iter()
                 .map(|a| AddRequest {
@@ -460,6 +483,12 @@ struct Worker<P, C> {
     /// the proof that a widget there was deleted. Memory only, so a deletion made while the app
     /// was not running is never followed.
     primary_seen: BTreeMap<String, u32>,
+    /// Widget ids a removal was tried for in this run. Such a widget is not removed again until
+    /// "sync now", so a removal that fails or has no effect cannot loop.
+    remove_tried: HashSet<u32>,
+    /// (panel, logical key) of every widget removed in this run: the add path does not bring it
+    /// back from a remaining own widget of the same key until "sync now".
+    removed_slots: HashSet<(u32, String)>,
     emit: Box<dyn Fn(AppEvent)>,
     timing: Timing,
     /// Index into the backoff table; reset by every successful call.
@@ -502,6 +531,8 @@ where
             halted: HashSet::new(),
             add_tried: HashMap::new(),
             primary_seen: BTreeMap::new(),
+            remove_tried: HashSet::new(),
+            removed_slots: HashSet::new(),
             emit: Box::new(emit),
             timing,
             attempt: 0,
@@ -596,6 +627,8 @@ where
                 self.halted.clear();
                 self.sources.clear();
                 self.add_tried.clear();
+                self.remove_tried.clear();
+                self.removed_slots.clear();
                 self.check(true)
             }
             Msg::SetAutoSync(on) => {
@@ -791,7 +824,9 @@ where
             }
         }
         let adds = self.allowed_adds(&plan, &stopped);
-        if syncing.is_empty() && adds.is_empty() {
+        let removes = self.allowed_removes(&plan, &stopped);
+        self.report_kept(&plan);
+        if syncing.is_empty() && adds.is_empty() && removes.is_empty() {
             // a new key of a type that is created on the other panels: look again against
             // the stored key, only then the report lists the panels that lack it
             let new_add_key = plan.types.iter().any(|tp| {
@@ -802,6 +837,7 @@ where
             });
             self.commit(&plan, &stopped);
             self.stuck_syncs = 0;
+            self.primary_seen = plan.primary_seen.clone();
             if (legacy && self.snapshot.entries().next().is_some()) || new_add_key {
                 return Ok(Cycle::Again);
             }
@@ -822,7 +858,9 @@ where
             .types
             .iter()
             .filter(|tp| {
-                syncing.iter().any(|s| s.key == tp.key) || adds.iter().any(|a| a.key == tp.key)
+                syncing.iter().any(|s| s.key == tp.key)
+                    || adds.iter().any(|a| a.key == tp.key)
+                    || removes.iter().any(|r| r.key == tp.key)
             })
             .collect();
         let backup = self.snapshot.clone();
@@ -838,11 +876,16 @@ where
             self.persist_snapshot();
         }
 
-        let input = script_input(&syncing, &adds);
+        let input = script_input(&syncing, &adds, &removes);
         // Tried before the call: whatever happens to it, it is not repeated on its own.
         for add in &adds {
             self.add_tried
                 .insert((add.panel, add.key.clone()), add_stamp(add));
+        }
+        for remove in &removes {
+            self.remove_tried.insert(remove.widget);
+            self.removed_slots
+                .insert((remove.panel, remove.key.clone()));
         }
         let done = self.call(|p| p.sync_with(&input))?;
         self.trace.mark("sync");
@@ -876,9 +919,14 @@ where
             return Ok(Cycle::Stale);
         }
 
-        let after = self.read_status()?;
+        let mut after = self.read_status()?;
+        if !removes.is_empty() {
+            // plasmashell lists a removed widget for a moment longer: look again before judging
+            after = self.settle_removes(&removes, after)?;
+        }
         self.trace.mark("verify");
         self.report_missing_adds(&adds, &done, &after);
+        let gone = self.verify_removes(&removes, &done, &after);
         let synced: HashSet<&str> = writing.iter().map(|tp| tp.key.as_str()).collect();
         let converged = !after.results.iter().any(|w| {
             synced.contains(w.logical_key().as_str())
@@ -891,6 +939,16 @@ where
         } else {
             self.stuck_syncs += 1;
         }
+        if !gone.is_empty() && self.snapshot.forget_widgets(&gone) {
+            self.persist_snapshot();
+        }
+        // Every planned removal verified: the primary's view is the new proof. Else the proof
+        // stays, so that "sync now" can try the rest again.
+        self.primary_seen = if !removes.is_empty() && gone.len() == removes.len() {
+            planner::primary_widgets(&after)
+        } else {
+            plan.primary_seen.clone()
+        };
         let notice = notice_of(&syncing);
         (self.emit)(AppEvent::Notice(notice));
         self.emit_source(&plan, &report);
@@ -903,7 +961,7 @@ where
     }
 
     /// The adds of the plan that may run now: not for a stopped or halted key, not one that was
-    /// already tried for the same config. A refused add also cuts off the later instances of
+    /// already tried for the same config, not into a slot that was just emptied by a removal. A refused add also cuts off the later instances of
     /// its panel and type (their ordinals would be wrong).
     fn allowed_adds<'p>(&self, plan: &'p Plan, stopped: &HashSet<&str>) -> Vec<&'p Add> {
         let mut cut: HashSet<(u32, &str)> = HashSet::new();
@@ -913,6 +971,7 @@ where
             let tried = self.add_tried.get(&(add.panel, add.key.clone()));
             let refused = stopped.contains(add.key.as_str())
                 || self.halted.contains(&add.key)
+                || self.removed_slots.contains(&(add.panel, add.key.clone()))
                 || tried.is_some_and(|stamp| *stamp == add_stamp(add));
             if cut.contains(&group) || refused {
                 cut.insert(group);
@@ -921,6 +980,79 @@ where
             }
         }
         out
+    }
+
+    /// The removals of the plan that may run now: not for a halted or stopped type, not a widget
+    /// that was already tried in this run.
+    fn allowed_removes<'p>(&self, plan: &'p Plan, stopped: &HashSet<&str>) -> Vec<&'p Remove> {
+        let stopped_type = |ty: &str| {
+            stopped
+                .iter()
+                .copied()
+                .chain(self.halted.iter().map(String::as_str))
+                .any(|key| split_logical_key(key).0 == ty)
+        };
+        plan.removes
+            .iter()
+            .filter(|r| {
+                !self.remove_tried.contains(&r.widget) && !stopped_type(split_logical_key(&r.key).0)
+            })
+            .collect()
+    }
+
+    /// Reads the status again while a widget that was removed is still listed, at most
+    /// `Timing::remove_checks` times.
+    fn settle_removes(&mut self, removes: &[&Remove], mut after: Report) -> Res<Report> {
+        let listed = |report: &Report| {
+            removes
+                .iter()
+                .any(|r| report.results.iter().any(|w| w.widget == Some(r.widget)))
+        };
+        for _ in 0..self.timing.remove_checks {
+            if !listed(&after) {
+                break;
+            }
+            self.wait(self.timing.remove_settle)?;
+            after = self.read_status()?;
+        }
+        Ok(after)
+    }
+
+    /// The ids of the widgets that are really gone after their removal. Every other one is
+    /// reported (with the script's reason if it gave one) and stays as it is.
+    fn verify_removes(&mut self, removes: &[&Remove], done: &Report, after: &Report) -> Vec<u32> {
+        let mut gone = Vec::new();
+        for r in removes {
+            if !after.results.iter().any(|w| w.widget == Some(r.widget)) {
+                gone.push(r.widget);
+                continue;
+            }
+            let why = done
+                .removed
+                .iter()
+                .find(|d| d.widget == Some(r.widget))
+                .and_then(|d| d.error.clone())
+                .unwrap_or_else(|| "das Widget ist nach dem Entfernen noch vorhanden".into());
+            self.report_error(format!(
+                "Widget entfernen fehlgeschlagen: {} auf Panel {} (Widget {}): {why}",
+                key_name(&r.key),
+                r.panel,
+                r.widget
+            ));
+        }
+        gone
+    }
+
+    /// Reports the copies that stay although their counterpart on the primary panel is gone.
+    fn report_kept(&mut self, plan: &Plan) {
+        for k in &plan.kept {
+            self.report_error(format!(
+                "Widget nicht entfernt: {} auf Panel {} (Widget {}) wurde nicht vom Sync angelegt",
+                key_name(&k.key),
+                k.panel,
+                k.widget
+            ));
+        }
     }
 
     /// Records widgets the sync created in the snapshot (as members and in `created`).
@@ -1201,7 +1333,7 @@ where
 mod tests {
     use super::*;
     use crate::config::{Entry, Value};
-    use crate::plasma::{Added, FpEntry, FpReport, Master, Mode, Primary, WidgetResult};
+    use crate::plasma::{Added, FpEntry, FpReport, Master, Mode, Primary, Removed, WidgetResult};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
@@ -1375,6 +1507,16 @@ mod tests {
         add_fails: bool,
         /// A creation reports success and a widget id, but no widget ever shows up.
         add_ghosts: bool,
+        /// Widget ids `remove()` was called for successfully, in order.
+        removed: Vec<u32>,
+        /// Every removal fails with an error and the widget stays.
+        remove_fails: bool,
+        /// A removal reports success, but the widget stays for ever.
+        remove_ghosts: bool,
+        /// A removed widget is still listed by this many more status calls.
+        remove_lag: u32,
+        /// Removed widgets that are still listed: id and status calls left.
+        lingering: Vec<(u32, u32)>,
     }
 
     impl Sim {
@@ -1445,6 +1587,70 @@ mod tests {
         }
     }
 
+    impl Sim {
+        /// What the script does for one `REMOVE` entry: refuses the primary panel and
+        /// everything that does not match its key, otherwise removes the widget (or fakes it).
+        fn remove(&mut self, req: &RemoveRequest, input: &ScriptInput) -> Removed {
+            let mut out = Removed {
+                panel: req.panel,
+                key: req.key.clone(),
+                widget: Some(req.widget),
+                error: None,
+            };
+            let (ty, n) = crate::plasma::split_logical_key(&req.key);
+            let screen = self
+                .widgets
+                .iter()
+                .find(|w| w.panel == req.panel)
+                .map(|w| w.screen);
+            let found = self
+                .widgets
+                .iter()
+                .find(|w| w.panel == req.panel && w.widget == req.widget);
+            let refusal = if screen.is_none_or(|s| s <= 0) {
+                Some("panel is on screen 0")
+            } else if ty != SM {
+                Some("type is not allowed to be removed")
+            } else if input
+                .targets
+                .as_ref()
+                .is_some_and(|t| !t.contains(&req.panel))
+            {
+                Some("panel is not targeted")
+            } else if found.is_none_or(|w| w.ty != ty || w.instance != n) {
+                Some("no such widget with this key")
+            } else {
+                None
+            };
+            if let Some(why) = refusal {
+                out.error = Some(why.into());
+            } else if self.remove_fails {
+                out.error = Some("remove failed: boom".into());
+            } else {
+                self.removed.push(req.widget);
+                if self.remove_lag > 0 {
+                    self.lingering.push((req.widget, self.remove_lag));
+                } else if !self.remove_ghosts {
+                    self.drop_widget(req.widget);
+                }
+            }
+            out
+        }
+
+        /// Takes a widget away; the instances of its type behind it move up.
+        fn drop_widget(&mut self, widget: u32) {
+            let Some(at) = self.widgets.iter().position(|w| w.widget == widget) else {
+                return;
+            };
+            let gone = self.widgets.remove(at);
+            for w in self.widgets.iter_mut() {
+                if w.panel == gone.panel && w.ty == gone.ty && w.instance > gone.instance {
+                    w.instance -= 1;
+                }
+            }
+        }
+    }
+
     #[derive(Clone, Default)]
     struct Fake(Rc<RefCell<Sim>>);
 
@@ -1453,6 +1659,11 @@ mod tests {
             let fake = Fake::default();
             fake.0.borrow_mut().widgets = widgets;
             fake
+        }
+
+        /// The user deletes a widget; the instances of its type behind it move up.
+        fn delete(&self, widget: u32) {
+            self.0.borrow_mut().drop_widget(widget);
         }
 
         fn enter(&self, what: &'static str) -> Result<(), PlasmaError> {
@@ -1616,6 +1827,17 @@ mod tests {
             if let Some(e) = self.0.borrow_mut().fail_status.pop_front() {
                 return Err(e);
             }
+            {
+                // removed widgets that plasmashell still lists go away call by call
+                let mut sim = self.0.borrow_mut();
+                let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut sim.lingering)
+                    .into_iter()
+                    .partition(|(_, n)| *n == 0);
+                sim.lingering = waiting.into_iter().map(|(w, n)| (w, n - 1)).collect();
+                for (widget, _) in due {
+                    sim.drop_widget(widget);
+                }
+            }
             let sim = self.0.borrow();
             let mut results = Vec::new();
             for w in sim.widgets.iter().filter(|w| w.screen >= 0) {
@@ -1690,6 +1912,10 @@ mod tests {
                 f(&mut sim.widgets);
             }
             let desired = input.desired.clone().unwrap_or_default();
+            let mut removed = Vec::new();
+            for req in input.remove.iter().flatten() {
+                removed.push(sim.remove(req, input));
+            }
             let mut added = Vec::new();
             for req in input.add.iter().flatten() {
                 added.push(sim.create(req, &desired));
@@ -1726,6 +1952,7 @@ mod tests {
             }
             let mut report = report_of(Mode::Sync, results);
             report.added = added;
+            report.removed = removed;
             Ok(report)
         }
     }
@@ -1762,6 +1989,8 @@ mod tests {
     fn fast() -> Timing {
         Timing {
             backoff: vec![Duration::from_millis(1), Duration::from_millis(2)],
+            remove_settle: Duration::from_millis(1),
+            remove_checks: 5,
         }
     }
 
@@ -3173,6 +3402,430 @@ mod tests {
         assert_eq!(add_calls(&sim), 1);
     }
 
+    // ---- removing the copies of a widget deleted on the primary panel ----
+
+    /// All copies on 104 and 79 (`copies`: instances 0..3 of both) were made by the sync.
+    fn rm_agreed(created: &[u32]) -> Snapshot {
+        let mut snap = sm_agreed();
+        for n in 0..3 {
+            let made: Vec<u32> = [104, 79]
+                .iter()
+                .map(|p| smw(*p, n))
+                .filter(|id| created.contains(id))
+                .collect();
+            assert!(snap.record_created(&sm_k(n), &made));
+        }
+        snap
+    }
+
+    fn all_copies() -> Vec<u32> {
+        [104, 79]
+            .iter()
+            .flat_map(|p| (0..3).map(move |n| smw(*p, n)))
+            .collect()
+    }
+
+    fn rm_opts(created: &[u32]) -> Opts {
+        let mut opts = Opts::new(true);
+        opts.snapshot = rm_agreed(created);
+        opts
+    }
+
+    /// The monitors of a panel as (instance, config title), in layout order.
+    fn monitors(sim: &Fake, panel: u32) -> Vec<(u32, Config)> {
+        let sim = sim.0.borrow();
+        let mut found: Vec<(u32, Config)> = sim
+            .widgets
+            .iter()
+            .filter(|w| w.panel == panel && w.ty == SM)
+            .map(|w| (w.instance, w.config.clone()))
+            .collect();
+        found.sort_by_key(|(n, _)| *n);
+        found
+    }
+
+    fn removed_ids(sim: &Fake) -> Vec<u32> {
+        let mut ids = sim.0.borrow().removed.clone();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn sorted(ids: &[u32]) -> Vec<u32> {
+        let mut v = ids.to_vec();
+        v.sort_unstable();
+        v
+    }
+
+    /// The sync calls that carried a `REMOVE` list.
+    fn remove_calls(sim: &Fake) -> usize {
+        let sim = sim.0.borrow();
+        sim.inputs
+            .iter()
+            .filter(|(mode, input)| *mode == Mode::Sync && input.remove.is_some())
+            .count()
+    }
+
+    /// The user deletes the GPU on the primary panel: the RAM becomes its instance 1.
+    fn delete_gpu(sim: &Fake) {
+        sim.delete(smw(PRIMARY, 1));
+    }
+
+    fn two_monitors_like_the_primary(sim: &Fake) {
+        for panel in [104, 79] {
+            assert_eq!(
+                monitors(sim, panel),
+                vec![(0, sm_cfg("CPU")), (1, sm_cfg("RAM"))],
+                "panel {panel}"
+            );
+        }
+    }
+
+    #[test]
+    fn deleting_a_widget_on_the_primary_removes_the_created_copies() {
+        let sim = Fake::with_world(sm_world());
+        let mut steps = Steps::started(sim.clone(), rm_opts(&all_copies()));
+        assert_eq!(sim.count("sync"), 0, "all in sync");
+        delete_gpu(&sim);
+        steps.send(Msg::ConfigChanged);
+
+        // one sync call: the third instance goes on both copies, the moved-up one follows the primary
+        assert_eq!(sim.count("sync"), 1);
+        assert_eq!(removed_ids(&sim), sorted(&[smw(104, 2), smw(79, 2)]));
+        two_monitors_like_the_primary(&sim);
+        assert_eq!(
+            monitors(&sim, PRIMARY),
+            vec![(0, sm_cfg("CPU")), (1, sm_cfg("RAM"))],
+            "the primary is never touched"
+        );
+        assert_eq!(sim.config(smw(PRIMARY, 2)), sm_cfg("RAM"));
+        {
+            let sim = sim.0.borrow();
+            let (_, input) = sim
+                .inputs
+                .iter()
+                .find(|(mode, i)| *mode == Mode::Sync && i.remove.is_some())
+                .expect("the sync with the removal");
+            let reqs = input.remove.as_ref().expect("remove list");
+            assert_eq!(
+                reqs.iter()
+                    .map(|r| (r.panel, r.widget, r.key.as_str()))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (79, smw(79, 2), sm_k(2).as_str()),
+                    (104, smw(104, 2), sm_k(2).as_str())
+                ]
+            );
+            assert_eq!(input.targets, Some(vec![79, 104]));
+            assert!(input.add.is_none());
+            assert_eq!(
+                sim.writes,
+                [smw(104, 1), smw(79, 1)],
+                "only the moved-up copies are written"
+            );
+        }
+        // the snapshot: the key #2 is gone, nothing else changed but the moved-up instance
+        let snap = steps.snapshot().clone();
+        assert!(snap.entry(&sm_k(2)).is_none(), "no member left: dropped");
+        assert!(!snap.pending());
+        let one = snap.entry(&sm_k(1)).expect("kept");
+        assert_eq!(
+            one.members,
+            sorted(&[smw(104, 1), smw(79, 1), smw(PRIMARY, 2)])
+        );
+        assert_eq!(one.created, sorted(&[smw(104, 1), smw(79, 1)]));
+        assert_eq!(
+            serde_json::from_value::<Config>(one.canonical.clone()).expect("config"),
+            sm_cfg("RAM")
+        );
+        let zero = snap.entry(&sm_k(0)).expect("kept");
+        assert_eq!(zero.members.len(), 3);
+        assert_eq!(zero.created, sorted(&[smw(104, 0), smw(79, 0)]));
+        let events = steps.events();
+        assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+        assert!(statuses(&events).last().expect("status").0.is_all_in_sync());
+
+        // the follow-up cycles are no-ops: nothing is written, removed or added, the snapshot stays
+        steps.settle();
+        steps.send(Msg::ConfigChanged);
+        steps.send(Msg::SyncNow);
+        steps.tick();
+        assert_eq!(sim.count("sync"), 1);
+        assert_eq!(removed_ids(&sim).len(), 2);
+        assert!(created_of(&sim).is_empty());
+        assert_eq!(steps.snapshot(), &snap);
+        assert!(errors(&steps.events()).is_empty());
+    }
+
+    #[test]
+    fn deleting_the_last_widget_on_the_primary_leaves_the_others_alone() {
+        let sim = Fake::with_world(sm_world());
+        let mut steps = Steps::started(sim.clone(), rm_opts(&all_copies()));
+        sim.delete(smw(PRIMARY, 2));
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(removed_ids(&sim), sorted(&[smw(104, 2), smw(79, 2)]));
+        assert!(
+            sim.0.borrow().writes.is_empty(),
+            "no instance moved: nothing to write"
+        );
+        for panel in [104, 79] {
+            assert_eq!(
+                monitors(&sim, panel),
+                vec![(0, sm_cfg("CPU")), (1, sm_cfg("GPU"))]
+            );
+        }
+    }
+
+    #[test]
+    fn a_widget_the_sync_did_not_create_is_never_removed_but_reported() {
+        // the third monitor of 79 is the user's own
+        let created: Vec<u32> = all_copies()
+            .into_iter()
+            .filter(|id| *id != smw(79, 2))
+            .collect();
+        let sim = Fake::with_world(sm_world());
+        let mut steps = Steps::started(sim.clone(), rm_opts(&created));
+        delete_gpu(&sim);
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(removed_ids(&sim), vec![smw(104, 2)]);
+        assert_eq!(monitors(&sim, 79).len(), 3, "the own widget stays");
+        assert!(
+            sim.0
+                .borrow()
+                .widgets
+                .iter()
+                .any(|w| w.widget == smw(79, 2))
+        );
+        let events = steps.events();
+        let expected = format!(
+            "Widget nicht entfernt: Systemmonitor 3 auf Panel 79 (Widget {}) wurde nicht vom Sync angelegt",
+            smw(79, 2)
+        );
+        assert!(
+            errors(&events).contains(&expected.as_str()),
+            "{:?}",
+            errors(&events)
+        );
+        // it stays a member of its key, the removed copy is forgotten
+        let snap = steps.snapshot().clone();
+        assert_eq!(
+            snap.entry(&sm_k(2)).map(|e| e.members.clone()),
+            Some(vec![smw(79, 2)])
+        );
+        assert_eq!(
+            snap.entry(&sm_k(2)).map(|e| e.created.clone()),
+            Some(vec![])
+        );
+        // later cycles leave it alone, also when nothing at all was created
+        steps.settle();
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(removed_ids(&sim), vec![smw(104, 2)]);
+        let sim = Fake::with_world(sm_world());
+        let mut steps = Steps::started(sim.clone(), rm_opts(&[]));
+        delete_gpu(&sim);
+        steps.send(Msg::ConfigChanged);
+        assert!(sim.0.borrow().removed.is_empty());
+        assert_eq!(monitors(&sim, 104).len(), 3);
+        assert_eq!(errors(&steps.events()).len(), 2, "one hint per copy");
+        // the instance that moved up still follows the primary
+        assert_eq!(sim.config(smw(104, 1)), sm_cfg("RAM"));
+        steps.settle();
+        steps.send(Msg::ConfigChanged);
+        steps.send(Msg::SyncNow);
+        assert!(sim.0.borrow().removed.is_empty());
+    }
+
+    #[test]
+    fn a_deletion_on_a_secondary_panel_removes_nothing_elsewhere() {
+        let sim = Fake::with_world(sm_world());
+        let mut steps = Steps::started(sim.clone(), rm_opts(&all_copies()));
+        sim.delete(smw(104, 2));
+        steps.send(Msg::ConfigChanged);
+        assert!(sim.0.borrow().removed.is_empty());
+        assert_eq!(remove_calls(&sim), 0);
+        for panel in [PRIMARY, 79] {
+            assert_eq!(monitors(&sim, panel).len(), 3, "panel {panel}");
+        }
+        // the existing behaviour: the copy is created again
+        assert_eq!(created_of(&sim), vec![(104, sm_k(2))]);
+    }
+
+    #[test]
+    fn nothing_is_removed_while_the_primary_looks_empty_or_broken() {
+        // no monitor at all on the primary: the same as a panel that has not loaded yet
+        let sim = Fake::with_world(sm_world());
+        let mut steps = Steps::started(sim.clone(), rm_opts(&all_copies()));
+        for n in 0..3 {
+            sim.delete(smw(PRIMARY, 2 - n));
+        }
+        steps.send(Msg::ConfigChanged);
+        steps.send(Msg::SyncNow);
+        assert_eq!(remove_calls(&sim), 0);
+        assert!(sim.0.borrow().removed.is_empty());
+        assert_eq!(monitors(&sim, 104).len(), 3);
+
+        // the task manager of the primary is gone together with a monitor
+        let sim = Fake::with_world(sm_world());
+        let mut steps = Steps::started(sim.clone(), rm_opts(&all_copies()));
+        delete_gpu(&sim);
+        sim.0
+            .borrow_mut()
+            .widgets
+            .retain(|w| !(w.panel == PRIMARY && w.ty == TASKS));
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(remove_calls(&sim), 0);
+        assert_eq!(monitors(&sim, 79).len(), 3);
+    }
+
+    #[test]
+    fn nothing_is_removed_without_auto_sync_or_without_having_seen_the_widget() {
+        let sim = Fake::with_world(sm_world());
+        let mut opts = rm_opts(&all_copies());
+        opts.auto_sync = false;
+        let mut steps = Steps::started(sim.clone(), opts);
+        delete_gpu(&sim);
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(sim.count("sync"), 0);
+        // the primary was never looked at with the sync on: the deletion is not known
+        steps.send(Msg::SetAutoSync(true));
+        assert_eq!(remove_calls(&sim), 0);
+        assert!(sim.0.borrow().removed.is_empty());
+        // a deletion made while the app was not running is not followed either
+        let sim = Fake::with_world(sm_world());
+        delete_gpu(&sim);
+        let _steps = Steps::started(sim.clone(), rm_opts(&all_copies()));
+        assert!(sim.0.borrow().removed.is_empty());
+    }
+
+    #[test]
+    fn a_halted_type_is_not_followed_until_sync_now() {
+        let sim = Fake::with_world(sm_world());
+        let mut steps = Steps::started(sim.clone(), rm_opts(&all_copies()));
+        steps.rig.worker.halted.insert(sm_k(0));
+        delete_gpu(&sim);
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(remove_calls(&sim), 0);
+        steps.send(Msg::SyncNow);
+        assert_eq!(removed_ids(&sim), sorted(&[smw(104, 2), smw(79, 2)]));
+        two_monitors_like_the_primary(&sim);
+    }
+
+    #[test]
+    fn a_failed_removal_is_reported_and_not_retried_until_sync_now() {
+        let sim = Fake::with_world(sm_world());
+        sim.0.borrow_mut().remove_fails = true;
+        let mut steps = Steps::started(sim.clone(), rm_opts(&all_copies()));
+        delete_gpu(&sim);
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(remove_calls(&sim), 1);
+        let events = steps.events();
+        let want = format!(
+            "Widget entfernen fehlgeschlagen: Systemmonitor 3 auf Panel 79 (Widget {}): remove failed: boom",
+            smw(79, 2)
+        );
+        assert!(
+            errors(&events).contains(&want.as_str()),
+            "{:?}",
+            errors(&events)
+        );
+        assert_eq!(monitors(&sim, 104).len(), 3, "nothing was removed");
+        // the widgets stay known as created, so that they can be removed later
+        assert_eq!(
+            steps.snapshot().entry(&sm_k(2)).map(|e| e.created.clone()),
+            Some(sorted(&[smw(104, 2), smw(79, 2)]))
+        );
+        // later cycles do not try again, whatever changes elsewhere
+        for i in 0..3 {
+            steps.settle();
+            pin(&sim, 104, &format!("applications:p{i}.desktop"));
+            steps.send(Msg::ConfigChanged);
+            steps.tick();
+        }
+        assert_eq!(remove_calls(&sim), 1, "once per id and run");
+        // "sync now" tries again, and now it works
+        sim.0.borrow_mut().remove_fails = false;
+        steps.settle();
+        steps.send(Msg::SyncNow);
+        assert_eq!(remove_calls(&sim), 2);
+        assert_eq!(removed_ids(&sim), sorted(&[smw(104, 2), smw(79, 2)]));
+        two_monitors_like_the_primary(&sim);
+        assert!(steps.snapshot().entry(&sm_k(2)).is_none());
+        // and that was the last time
+        steps.send(Msg::SyncNow);
+        assert_eq!(remove_calls(&sim), 2);
+    }
+
+    #[test]
+    fn a_removal_without_effect_is_reported_and_keeps_the_widget_known() {
+        let sim = Fake::with_world(sm_world());
+        sim.0.borrow_mut().remove_ghosts = true;
+        let mut steps = Steps::started(sim.clone(), rm_opts(&all_copies()));
+        delete_gpu(&sim);
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(remove_calls(&sim), 1);
+        let events = steps.events();
+        assert!(
+            errors(&events).iter().any(|e| e
+                .starts_with("Widget entfernen fehlgeschlagen: Systemmonitor 3 auf Panel")
+                && e.ends_with("das Widget ist nach dem Entfernen noch vorhanden")),
+            "{:?}",
+            errors(&events)
+        );
+        assert_eq!(
+            steps.snapshot().entry(&sm_k(2)).map(|e| e.created.len()),
+            Some(2)
+        );
+        steps.settle();
+        steps.send(Msg::ConfigChanged);
+        steps.tick();
+        assert_eq!(remove_calls(&sim), 1, "no loop");
+    }
+
+    #[test]
+    fn a_widget_that_plasma_still_lists_for_a_moment_is_waited_for() {
+        let sim = Fake::with_world(sm_world());
+        sim.0.borrow_mut().remove_lag = 2;
+        let mut steps = Steps::started(sim.clone(), rm_opts(&all_copies()));
+        delete_gpu(&sim);
+        let before = sim.count("status");
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(remove_calls(&sim), 1);
+        assert!(
+            sim.count("status") >= before + 4,
+            "read again until the widgets vanished"
+        );
+        assert!(
+            errors(&steps.events()).is_empty(),
+            "{:?}",
+            errors(&steps.events())
+        );
+        two_monitors_like_the_primary(&sim);
+        assert!(steps.snapshot().entry(&sm_k(2)).is_none());
+    }
+
+    #[test]
+    fn a_removed_own_key_is_not_created_again_from_a_remaining_widget() {
+        // 79 keeps its own third monitor; 104's copy is removed and is not re-created from it
+        let created: Vec<u32> = all_copies()
+            .into_iter()
+            .filter(|id| *id != smw(79, 2))
+            .collect();
+        let sim = Fake::with_world(sm_world());
+        let mut steps = Steps::started(sim.clone(), rm_opts(&created));
+        delete_gpu(&sim);
+        steps.send(Msg::ConfigChanged);
+        // any later check sees the key #2 missing on 104 (79 still has it)
+        steps.settle();
+        pin(&sim, 104, "applications:later.desktop");
+        steps.send(Msg::ConfigChanged);
+        assert_eq!(
+            sim.count("sync"),
+            2,
+            "the pin was synced, that check did run"
+        );
+        assert!(created_of(&sim).is_empty());
+        assert_eq!(monitors(&sim, 104).len(), 2);
+    }
+
     // ---- flip-flop guard ----
 
     /// Alternates the pin between 104 (even `i`) and 179 (odd `i`) for `i` in `range`, each
@@ -3342,6 +3995,7 @@ mod tests {
         let mut opts = Opts::new(true);
         opts.timing = Timing {
             backoff: vec![Duration::from_secs(30)],
+            ..fast()
         };
         let started = Instant::now();
         let out = go(&sim, opts, &[]);

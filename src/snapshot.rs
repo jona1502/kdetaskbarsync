@@ -243,7 +243,6 @@ impl Snapshot {
     /// Forgets widgets that were removed from Plasma: their ids leave `members` and `created`
     /// of every key, and a key that has no member left is dropped. Nothing else changes.
     /// Returns true if anything changed.
-    #[allow(dead_code)] // TEMP: used by the worker in a later commit
     pub fn forget_widgets(&mut self, ids: &[u32]) -> bool {
         let mut changed = false;
         let mut emptied = Vec::new();
