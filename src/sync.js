@@ -14,6 +14,13 @@
 //     consecutive, so the caller lists the instances of a panel in ascending order). `from` is the panel whose layout is the model: the widget
 //     directly before the instance there (type + instance) is looked up on the target and the new widget is put right behind it.
 //     Result: "added": [ { panel, key, widget, index, positioned, repairedKeys?, verifiedInSync, error? } ] (one per entry, in order).
+//   var REMOVE = [ { panel, widget, key } ];   MODE "sync" only: remove these widgets FIRST (before ADD and before the per-widget writes, so that
+//     nothing is created or written next to a widget that is about to vanish; the removed widgets are then left out of the rest of the run, even
+//     if plasmashell still lists them). key = "type#instance" names the widget's logical key: the widget must be on that panel, be of that type
+//     (one of ADD_TYPES, nothing else is ever removed) and have exactly that instance ordinal (ordinals are read once before the first removal).
+//     The panel must be on a screen > 0 (a panel on screen 0 is the primary: never touched, whatever the caller says) and, if TARGETS is given,
+//     targeted. Result: "removed": [ { panel, widget, key, error? } ] (one per entry, in order). The layout is NOT verified here: right after
+//     remove() AppletOrder is stale (docs/systemmonitor-findings.md), the caller looks again in a later call.
 // Without DESIRED (legacy): the first screen-0 panel with a watched widget is the master; only panels on screens > 0 are compared/written.
 // Legacy compares per type (the first widget of a type is the baseline of all of them), which would equalise several instances, so the
 // NESTED_TYPES are skipped in legacy mode even with WATCH_NESTED.
@@ -33,10 +40,12 @@
     var expect = (typeof EXPECT === "undefined") ? null : EXPECT;
     var targets = (typeof TARGETS === "undefined") ? null : TARGETS;
     var adds = (typeof ADD === "undefined") ? null : ADD;
+    var removes = (typeof REMOVE === "undefined") ? null : REMOVE;
     if (desired !== null && (typeof desired !== "object" || Array.isArray(desired))) throw new Error("DESIRED must be an object");
     if (expect !== null && (typeof expect !== "object" || Array.isArray(expect))) throw new Error("EXPECT must be an object");
     if (targets !== null && !Array.isArray(targets)) throw new Error("TARGETS must be an array");
     if (adds !== null && !Array.isArray(adds)) throw new Error("ADD must be an array");
+    if (removes !== null && !Array.isArray(removes)) throw new Error("REMOVE must be an array");
     // Launcher (start menu button) flavours are separate types like icontasks/taskmanager: only same-type widgets are compared.
     var LAUNCHER_TYPES = ["org.kde.plasma.kickoff", "org.kde.plasma.kicker", "org.kde.plasma.kickerdash"];
     // Types whose "launchers" reorder can be applied live (see liveReorder); everything else is written plainly.
@@ -79,6 +88,14 @@
     function isNestedKey(k) { return k.indexOf("|") >= 0; }
     // Reader problems (e.g. unusable group names), reported once per message in the result's errors.
     var readErrors = {};
+    // Ids of the widgets removed by REMOVE in this run: plasmashell may keep listing them for a moment, so every later step skips them.
+    var removedIds = {};
+    // The widgets of a panel without the ones this run has removed.
+    function widgetsOf(p) {
+        var all = p.widgets(), out = [];
+        for (var i = 0; i < all.length; i++) if (!hasOwn(removedIds, String(all[i].id))) out.push(all[i]);
+        return out;
+    }
 
     // Read [General] of a widget as { keys: [..], vals: {k: {list: bool, set: bool, v: string|array}} }
     function readGeneral(w) {
@@ -330,7 +347,7 @@
         return idx >= 0 ? idx : -1;
     }
     function instanceOrdinals(p) {
-        var all = p.widgets(), byType = {}, out = {}, i;
+        var all = widgetsOf(p), byType = {}, out = {}, i;
         for (i = 0; i < all.length; i++) {
             var idx = layoutIndex(all[i]);
             var t = all[i].type;
@@ -375,7 +392,7 @@
     // legacy mode never looks at the nested types (see the header), so they do not make a panel the master either
     var masterTypes = [];
     for (var mti = 0; mti < WATCHED.length; mti++) if (desired !== null || !inArr(NESTED_TYPES, WATCHED[mti])) masterTypes.push(WATCHED[mti]);
-    function hasWatched(p) { var ws = p.widgets(); for (var i = 0; i < ws.length; i++) if (inArr(masterTypes, ws[i].type)) return true; return false; }
+    function hasWatched(p) { var ws = widgetsOf(p); for (var i = 0; i < ws.length; i++) if (inArr(masterTypes, ws[i].type)) return true; return false; }
     for (var ci = 0; ci < cands.length && !masterPanel; ci++) if (hasWatched(cands[ci])) masterPanel = cands[ci];
     if (masterPanel) result.primary = { panel: masterPanel.id, screen: 0 };
     if (!masterPanel && cands.length) masterPanel = cands[0];   // legacy "master": falls back to a panel without watched widgets
@@ -493,7 +510,7 @@
 
     // Widgets of a panel that have a layout position, in layout order.
     function layoutOf(p) {
-        var all = p.widgets(), out = [];
+        var all = widgetsOf(p), out = [];
         for (var i = 0; i < all.length; i++) { var idx = layoutIndex(all[i]); if (idx >= 0) out.push({ w: all[i], index: idx }); }
         out.sort(function (a, b) { return (a.index - b.index) || (a.w.id - b.w.id); });
         return out;
@@ -524,7 +541,7 @@
         return null;
     }
     function countOfType(p, type) {
-        var all = p.widgets(), n = 0;
+        var all = widgetsOf(p), n = 0;
         for (var i = 0; i < all.length; i++) if (all[i].type === type) n++;
         return n;
     }
@@ -588,6 +605,46 @@
         result.added = done;
     }
 
+    // Why a REMOVE entry must not be executed, or null. `ord` is the widget's instance ordinal as read before the first removal.
+    function refuseRemove(r, p, w, ord) {
+        if (!r || typeof r.panel !== "number" || typeof r.widget !== "number" || typeof r.key !== "string") return "malformed entry";
+        var pk = parseKey(r.key);
+        if (pk.instance === null) return "key has no instance ordinal";
+        if (!inArr(ADD_TYPES, pk.type)) return "type is not allowed to be removed: " + pk.type;
+        if (!p) return "no such panel";
+        if (p.screen === 0) return "panel is on screen 0 (the primary panel is never touched)";
+        if (p.screen < 0) return "panel is not on a screen";
+        if (targets !== null && !inArr(targets, p.id)) return "panel is not targeted";
+        if (!w) return "no such widget on the panel";
+        if (hasOwn(removedIds, String(w.id))) return "widget was already removed in this run";
+        if (w.type !== pk.type) return "widget has another type: " + w.type;
+        if (ord !== pk.instance) return "instance ordinal mismatch: the widget is instance " + ord;
+        return null;
+    }
+    // Removes the widgets of REMOVE (MODE "sync"). The ordinals of all involved panels are read first: a removal must not change what the
+    // next entry is compared with. The id of a removed widget goes to removedIds; the layout is not read back (see the header).
+    function removeWidgets() {
+        var done = [], ords = {}, ri;
+        for (ri = 0; ri < removes.length; ri++) {
+            var q = removes[ri], qp = q ? findPanel(q.panel) : null;
+            if (qp && !hasOwn(ords, String(qp.id))) ords[String(qp.id)] = instanceOrdinals(qp);
+        }
+        for (ri = 0; ri < removes.length; ri++) {
+            var r = removes[ri], rec = { panel: r && r.panel, widget: r && r.widget, key: r && r.key };
+            done.push(rec);
+            var rp = r ? findPanel(r.panel) : null, rw = null;
+            if (rp) {
+                var all = rp.widgets();
+                for (var wi2 = 0; wi2 < all.length; wi2++) if (all[wi2].id === r.widget) { rw = all[wi2]; break; }
+            }
+            var why = refuseRemove(r, rp, rw, rw ? ords[String(rp.id)][String(rw.id)] : null);
+            if (why) { rec.error = why; continue; }
+            try { rw.remove(); removedIds[String(rw.id)] = true; } catch (e) { rec.error = "remove failed: " + e; }
+        }
+        result.removed = done;
+    }
+
+    if (mode === "sync" && removes !== null && removes.length) removeWidgets();
     if (mode === "sync" && adds !== null && adds.length) addWidgets();
 
     var inst = {};   // widget id -> instance ordinal of the panel being processed
@@ -601,7 +658,7 @@
         if (p.screen < 0) { result.skipped.push({ panel: p.id, screen: p.screen, reason: "screen -1 (not on a screen)" }); continue; }
         if (desired === null && p.screen === 0) { result.skipped.push({ panel: p.id, screen: 0, reason: "additional panel on master screen" }); continue; }
         var canWrite = targets === null || inArr(targets, p.id);
-        var ws = p.widgets();
+        var ws = widgetsOf(p);
         inst = instanceOrdinals(p);
         var types = desired === null ? btypes : WATCHED;
         for (ti = 0; ti < types.length; ti++) {
