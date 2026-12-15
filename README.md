@@ -16,6 +16,17 @@ Kleine Tray-App für KDE Plasma 6: Taskleiste (angepinnte Programme und Einstell
 - „Zuletzt gesynct“ zeigt das Alter („vor 5 s“) statt einer Uhrzeit.
 - Läuft nur einmal: Ein zweiter Start öffnet das Fenster der laufenden Instanz.
 
+## Systemmonitor-Widgets
+
+Systemmonitor-Widgets (z. B. CPU, GPU, RAM) des Hauptmonitor-Panels werden auf die anderen Panels mit Taskleiste gespiegelt.
+
+- Fehlende Widgets legt die App direkt hinter der Taskleiste an, in derselben Position wie auf dem Hauptmonitor.
+- Einstellungen (Sensoren, Farben, Beschriftungen, Aussehen) werden pro Widget abgeglichen. Mehrere Widgets werden über ihre Reihenfolge im Panel zugeordnet.
+- Angelegt werden nur Systemmonitor-Widgets, nie auf dem Hauptmonitor.
+- Löschst du ein Widget auf dem Hauptmonitor, entfernt die App nur die Kopien, die sie selbst angelegt hat. Eigene Widgets bleiben, ebenso das letzte verbleibende Widget auf dem Hauptmonitor. Das passiert nur, solange die App läuft.
+- Löschst du eine Kopie auf einem Nebenmonitor, kommt sie beim nächsten Start zurück.
+- Die Spalte „Monitor“ im Fenster und in `--status` zeigt den Status je Panel.
+
 ## Bedienung per Kommandozeile
 
 ```
@@ -87,7 +98,7 @@ Die App liest und schreibt die Panel-Einstellungen über die Plasma-Scripting-AP
 ## Einschränkungen
 
 - Einstellungen der Tray-Unter-Applets (Batterie usw.) werden nicht synchronisiert.
-- Fehlt ein Widget auf einem Panel, wird es nicht hinzugefügt.
+- Fehlende Widgets werden nur für Systemmonitor-Widgets angelegt (siehe oben), alle anderen Typen nie.
 - Eine reine Umsortierung der Launcher wird live angewendet (Liste leeren, neu schreiben, Filter umschalten). Dabei bleibt `showOnlyMinimized=false` explizit in der Config stehen, das gilt beim Vergleich als Standardwert.
 
 ## Entwicklung
