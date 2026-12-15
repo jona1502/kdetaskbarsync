@@ -2,6 +2,13 @@
 
 Alle wichtigen Änderungen an diesem Projekt. Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/).
 
+## [Unreleased]
+
+### Hinzugefügt
+
+- Spalte „Monitor“ im Fenster und in `--status`.
+- Vom Sync angelegte Systemmonitor-Widgets werden entfernt, wenn das Gegenstück auf dem Hauptmonitor gelöscht wird (eigene Widgets nie).
+
 ## [0.3.0] – 2026-12-15
 
 ### Hinzugefügt
