@@ -31,6 +31,10 @@ pub struct Input<'a> {
     pub settle: Duration,
     /// Take this panel's widget config as desired for every type it has, whatever the snapshot says.
     pub force_source: Option<u32>,
+    /// Logical key to widget id of the widgets the primary panel had at the last completed
+    /// check (`Plan::primary_seen` of that check). The proof that a widget of the primary panel
+    /// was deleted rather than never there; see [`plan_removals`].
+    pub primary_seen: &'a BTreeMap<String, u32>,
 }
 
 /// Where the desired config comes from.
@@ -93,6 +97,24 @@ pub struct Add {
     pub desired: Config,
 }
 
+/// A widget the sync created that has to go: its counterpart on the primary panel was deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remove {
+    pub panel: u32,
+    pub widget: u32,
+    /// Logical key `type#instance` the widget has on its panel now.
+    pub key: String,
+}
+
+/// A copy that stays although its counterpart on the primary panel was deleted: the sync did
+/// not create it, so it is the user's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    pub panel: u32,
+    pub widget: u32,
+    pub key: String,
+}
+
 /// The canonical config and members to store. For `Action::Nothing` it can be committed
 /// right away, for a sync only after the write has been verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +174,15 @@ pub struct Plan {
     /// panel and type, without gaps. Only panels with a task manager on a screen other than
     /// the primary panel get widgets; only the types of [`ADD_TYPES`] are ever listed.
     pub adds: Vec<Add>,
+    /// Copies the sync created that follow a deletion on the primary panel, ordered by
+    /// (panel, instance). See [`plan_removals`] for the rules; only the types of [`ADD_TYPES`].
+    pub removes: Vec<Remove>,
+    /// Copies of such a deletion that are not removed because the sync did not create them.
+    pub kept: Vec<Kept>,
+    /// What the primary panel looks like after this check, to be passed as
+    /// [`Input::primary_seen`] to the next one (the caller adopts it when it has acted on this
+    /// plan). While removals are planned the proof is kept as it is.
+    pub primary_seen: BTreeMap<String, u32>,
     /// The snapshot was pending and is being recovered from; the caller clears the flag once
     /// the plan is applied and verified.
     pub pending_recovery: bool,
@@ -193,6 +224,9 @@ impl<'a> Part<'a> {
 struct Ctx<'a> {
     input: &'a Input<'a>,
     primary: Option<u32>,
+    /// Keys whose desired config is the primary panel's: the types that lost an instance there
+    /// (see [`plan_removals`]), because the instances behind the deleted one moved up.
+    primary_wins: BTreeSet<String>,
 }
 
 /// Decides what to do for every widget type found in the report.
@@ -202,7 +236,13 @@ pub fn decide(input: &Input<'_>) -> Plan {
         .primary
         .as_ref()
         .map(|Primary { panel, .. }| *panel);
-    let ctx = Ctx { input, primary };
+    let mut ctx = Ctx {
+        input,
+        primary,
+        primary_wins: BTreeSet::new(),
+    };
+    let removal = plan_removals(&ctx);
+    ctx.primary_wins = removal.primary_wins;
     let mut by_key: BTreeMap<String, Vec<Part<'_>>> = BTreeMap::new();
     for w in &input.report.results {
         if let Some(part) = Part::from_result(w) {
@@ -217,12 +257,187 @@ pub fn decide(input: &Input<'_>) -> Plan {
         })
         .collect();
     let pending_recovery = input.mode == SourceMode::Any && input.snapshot.pending();
-    let adds = plan_adds(&ctx, &types);
+    let mut adds = plan_adds(&ctx, &types);
+    // never create and remove widgets of one type in the same cycle: the ordinals are in motion
+    adds.retain(|a| {
+        !removal
+            .removes
+            .iter()
+            .any(|r| split_logical_key(&r.key).0 == a.widget_type)
+    });
     Plan {
         types,
         adds,
+        removes: removal.removes,
+        kept: removal.kept,
+        primary_seen: removal.primary_seen,
         pending_recovery,
     }
+}
+
+/// What the primary panel looks like in `report`: logical key to widget id of every widget on
+/// it that was read.
+pub fn primary_widgets(report: &Report) -> BTreeMap<String, u32> {
+    let Some(Primary { panel, .. }) = &report.primary else {
+        return BTreeMap::new();
+    };
+    report
+        .results
+        .iter()
+        .filter(|w| w.panel == *panel && w.screen >= 0 && w.status != Status::Error)
+        .filter_map(|w| Some((w.logical_key(), w.widget?)))
+        .collect()
+}
+
+/// True if nothing in `report` says that `panel` could not be read completely: no widget result
+/// with an error and no script error that names the panel.
+fn panel_readable(report: &Report, panel: u32) -> bool {
+    let named = format!("panel {panel} ");
+    !report
+        .results
+        .iter()
+        .any(|w| w.panel == panel && w.status == Status::Error)
+        && !report.errors.iter().any(|e| e.starts_with(&named))
+}
+
+/// What [`plan_removals`] found.
+#[derive(Default)]
+struct Removal {
+    removes: Vec<Remove>,
+    kept: Vec<Kept>,
+    primary_wins: BTreeSet<String>,
+    primary_seen: BTreeMap<String, u32>,
+}
+
+/// The copies that follow a deletion on the primary panel, for the types of [`ADD_TYPES`].
+///
+/// Evidence of a deletion: [`Input::primary_seen`] says the primary panel had `M` instances of
+/// the type (keys `type#0..M-1`, one widget id each); now it has `N` (1 <= N < M); exactly `M - N`
+/// of those widget ids are gone from the whole report and the other `N` are still on the
+/// primary panel (so nothing new was added there). Then on every other panel the instances
+/// `N..M-1` of the type are removed, but only those whose widget id is in `created` of their
+/// key in the snapshot (the sync made them); the others are returned as `kept`.
+///
+/// Guards, all of which must hold, else nothing is removed and the proof is kept as it is:
+///  * the report has a primary panel and it was read without errors (no widget result with an
+///    error, no script error naming it);
+///  * the primary panel is otherwise intact: every widget of a type that is not in
+///    [`ADD_TYPES`] that [`Input::primary_seen`] knew is still there, and there was at least
+///    one. A primary that lost its task manager or tray too (plasmashell restarting, a panel
+///    that is not loaded completely) is not trusted to say anything about the systemmonitors;
+///  * `N >= 1`: a primary without any instance of the type is indistinguishable from one that
+///    has not loaded its widgets yet, so the last instance is never followed;
+///  * the other panel is on a screen, is not the primary, and was read without errors.
+///
+/// While removals are planned the type's proof (`primary_seen`) stays as it was, so a removal
+/// that fails can be planned again; the types that lost an instance take the primary's config
+/// for the instances that moved up (`primary_wins`).
+fn plan_removals(ctx: &Ctx<'_>) -> Removal {
+    let input = ctx.input;
+    let prev = input.primary_seen;
+    let Some(primary) = ctx.primary else {
+        return Removal {
+            primary_seen: prev.clone(),
+            ..Removal::default()
+        };
+    };
+    let report = input.report;
+    let now = primary_widgets(report);
+    let readable = panel_readable(report, primary);
+    let on_primary: BTreeSet<u32> = now.values().copied().collect();
+    let evidence = prev
+        .iter()
+        .filter(|(k, _)| !ADD_TYPES.contains(&split_logical_key(k).0))
+        .map(|(_, id)| on_primary.contains(id))
+        .collect::<Vec<_>>();
+    let intact = readable && !evidence.is_empty() && evidence.iter().all(|present| *present);
+    let anywhere: BTreeSet<u32> = report.results.iter().filter_map(|w| w.widget).collect();
+
+    let mut out = Removal::default();
+    let mut frozen: BTreeSet<String> = BTreeSet::new();
+    if intact {
+        for ty in ADD_TYPES {
+            let proofs: BTreeMap<u32, u32> = prev
+                .iter()
+                .filter(|(k, _)| split_logical_key(k).0 == ty)
+                .map(|(k, id)| (split_logical_key(k).1, *id))
+                .collect();
+            let had = u32::try_from(proofs.len()).unwrap_or(u32::MAX);
+            let ids: BTreeSet<u32> = proofs.values().copied().collect();
+            let have = now.keys().filter(|k| split_logical_key(k).0 == ty).count();
+            let have = u32::try_from(have).unwrap_or(u32::MAX);
+            let gone = proofs.values().filter(|id| !anywhere.contains(id)).count();
+            let moved = proofs
+                .values()
+                .any(|id| anywhere.contains(id) && !on_primary.contains(id));
+            let consistent = proofs.keys().copied().eq(0..had)
+                && ids.len() == proofs.len()
+                && !moved
+                && have >= 1
+                && gone >= 1
+                && usize::try_from(had)
+                    .is_ok_and(|h| h == usize::try_from(have).unwrap_or(0) + gone);
+            if !consistent {
+                continue;
+            }
+            // the instances that moved up follow the primary, the ones behind them are copies to remove
+            out.primary_wins
+                .extend((0..have).map(|n| format!("{ty}#{n}")));
+            let mut found = Vec::new();
+            for w in &report.results {
+                let (Some(widget), Some(n)) = (w.widget, w.instance) else {
+                    continue;
+                };
+                if w.widget_type != ty
+                    || w.screen < 0
+                    || Some(w.panel) == ctx.primary
+                    || !(have..had).contains(&n)
+                    || !panel_readable(report, w.panel)
+                {
+                    continue;
+                }
+                let key = format!("{ty}#{n}");
+                let created = input
+                    .snapshot
+                    .entry(&key)
+                    .is_some_and(|e| e.created.contains(&widget));
+                found.push((w.panel, n, widget, key, created));
+            }
+            found.sort();
+            for (panel, _, widget, key, created) in found {
+                if created {
+                    out.removes.push(Remove { panel, widget, key });
+                } else {
+                    out.kept.push(Kept { panel, widget, key });
+                }
+            }
+            if out
+                .removes
+                .iter()
+                .any(|r| split_logical_key(&r.key).0 == ty)
+            {
+                frozen.extend((0..had).map(|n| format!("{ty}#{n}")));
+            }
+        }
+    }
+
+    // The proof for the next check: what is there now; the ADD_TYPES entries that are not there
+    // stay while the primary could not be read or looks broken (they may just be loading), and
+    // while their removal is planned.
+    let mut next = now.clone();
+    for (key, id) in prev {
+        let keep = !readable || (!intact && ADD_TYPES.contains(&split_logical_key(key).0));
+        if !next.contains_key(key) && keep {
+            next.insert(key.clone(), *id);
+        }
+    }
+    for key in &frozen {
+        if let Some(id) = prev.get(key) {
+            next.insert(key.clone(), *id);
+        }
+    }
+    out.primary_seen = next;
+    out
 }
 
 /// The widgets to create: every logical key of [`ADD_TYPES`] that the report lists as missing
@@ -473,6 +688,11 @@ fn plan_type(ctx: &Ctx<'_>, t: &str, parts: &[Part<'_>]) -> TypePlan {
         && let Some(part) = parts.iter().find(|p| p.panel == forced)
     {
         return from_panel(ctx, t, parts, part, Reason::Forced);
+    }
+    if ctx.primary_wins.contains(t)
+        && let Some(part) = parts.iter().find(|p| Some(p.panel) == ctx.primary)
+    {
+        return from_panel(ctx, t, parts, part, Reason::Primary);
     }
     if ctx.input.mode == SourceMode::Primary {
         return match parts.iter().find(|p| Some(p.panel) == ctx.primary) {
@@ -860,6 +1080,7 @@ mod tests {
             skipped: vec![],
             errors: vec![],
             added: vec![],
+            removed: vec![],
         }
     }
 
@@ -878,6 +1099,8 @@ mod tests {
         mode: SourceMode,
         recent: HashMap<u32, Instant>,
         force: Option<u32>,
+        /// `Input::primary_seen`: what the primary panel looked like at the last check.
+        seen: BTreeMap<String, u32>,
         t0: Instant,
         later: Duration,
     }
@@ -890,6 +1113,7 @@ mod tests {
                 mode: SourceMode::Any,
                 recent: HashMap::new(),
                 force: None,
+                seen: BTreeMap::new(),
                 t0: Instant::now(),
                 later: Duration::from_secs(1),
             }
@@ -913,6 +1137,7 @@ mod tests {
                 now: self.t0 + self.later,
                 settle: SETTLE,
                 force_source: self.force,
+                primary_seen: &self.seen,
             })
         }
     }
@@ -1487,6 +1712,7 @@ mod tests {
             now: Instant::now(),
             settle: SETTLE,
             force_source: None,
+            primary_seen: &BTreeMap::new(),
         });
         let tp = of(&plan, TASKS);
         assert_eq!(tp.action, Action::Nothing);
@@ -1949,6 +2175,347 @@ mod tests {
             of(&plan, &sm_key(0)).action,
             Action::Sync(ref s) if s.source == Source::Panel(104)
         ));
+    }
+
+    // ---- removing copies that follow a deletion on the primary panel ----
+
+    /// The monitors of a panel as (widget id, title) in layout order.
+    type Mons<'a> = &'a [(u32, &'a str)];
+
+    fn mon_report(panels: &[(u32, i32, Mons<'_>)]) -> Report {
+        let mut r = report(&[]);
+        for (panel, screen, mons) in panels {
+            for (n, (id, title)) in (0u32..).zip(*mons) {
+                let c = sm_cfg(title);
+                r.results
+                    .push(result(*panel, *screen, &sm_key(n), Some(*id), Some(&c)));
+            }
+        }
+        let bars: Vec<(u32, i32)> = panels.iter().map(|(p, s, _)| (*p, *s)).collect();
+        with_bars(r, &bars)
+    }
+
+    const COPIES_104: Mons<'static> = &[(20, "CPU"), (21, "GPU"), (22, "RAM")];
+    const COPIES_79: Mons<'static> = &[(30, "CPU"), (31, "GPU"), (32, "RAM")];
+    const PRIMARY_NOW: Mons<'static> = &[(10, "CPU"), (12, "RAM")];
+    const ALL_COPIES: [u32; 6] = [20, 21, 22, 30, 31, 32];
+
+    /// The world the user deleted the GPU (11) from: the snapshot knows CPU/GPU/RAM on the
+    /// primary (10, 11, 12) and the copies 20..22 on 104 and 30..32 on 79, of which `created`
+    /// were made by the sync; the proof says the primary had all three; `now` is what the
+    /// primary has now.
+    fn rm_env(now: Mons<'_>, c104: Mons<'_>, c79: Mons<'_>, created: &[u32]) -> Env {
+        let mut env = Env::new(mon_report(&[(179, 0, now), (104, 1, c104), (79, 2, c79)]));
+        let old = [
+            ("CPU", [10, 20, 30]),
+            ("GPU", [11, 21, 31]),
+            ("RAM", [12, 22, 32]),
+        ];
+        for (n, (title, members)) in (0u32..).zip(old) {
+            let key = sm_key(n);
+            let value = serde_json::to_value(sm_cfg(title)).expect("serialises");
+            env.snap.set_entry(&key, value, members.to_vec());
+            let made: Vec<u32> = members
+                .into_iter()
+                .filter(|id| created.contains(id))
+                .collect();
+            assert!(env.snap.record_created(&key, &made));
+        }
+        env.seen = BTreeMap::from([
+            (sm_key(0), 10),
+            (sm_key(1), 11),
+            (sm_key(2), 12),
+            (TASKS.to_string(), tw(179)),
+        ]);
+        env
+    }
+
+    fn removed(plan: &Plan) -> Vec<(u32, u32, String)> {
+        plan.removes
+            .iter()
+            .map(|r| (r.panel, r.widget, r.key.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn deleting_a_widget_on_the_primary_removes_the_created_copies_behind_the_new_end() {
+        // GPU (11) deleted: RAM (12) is the primary's instance 1 now
+        for mode in [SourceMode::Any, SourceMode::Primary] {
+            let mut env = rm_env(PRIMARY_NOW, COPIES_104, COPIES_79, &ALL_COPIES);
+            env.mode = mode;
+            let plan = env.run();
+            assert_eq!(
+                removed(&plan),
+                vec![(79, 32, sm_key(2)), (104, 22, sm_key(2))],
+                "{mode:?}: instance 2 on both panels"
+            );
+            assert!(plan.kept.is_empty());
+            // the instance that moved up takes the primary's config, not the other way round
+            let tp = of(&plan, &sm_key(1));
+            assert_eq!(tp.reason, Reason::Primary);
+            let sync = sync_of(tp);
+            assert_eq!(sync.source, Source::Panel(179));
+            assert_eq!(sync.targets, vec![21, 31]);
+            assert_eq!(sync.desired.canon(), sm_cfg("RAM").canon());
+            assert_eq!(of(&plan, &sm_key(0)).action, Action::Nothing);
+            // the proof stays as it was until the removal is verified
+            assert_eq!(plan.primary_seen, env.seen);
+            assert!(plan.adds.is_empty());
+        }
+    }
+
+    #[test]
+    fn deleting_the_last_of_three_removes_only_the_third_instance() {
+        let mut env = rm_env(
+            &[(10, "CPU"), (11, "GPU")],
+            COPIES_104,
+            COPIES_79,
+            &ALL_COPIES,
+        );
+        let plan = env.run();
+        assert_eq!(
+            removed(&plan),
+            vec![(79, 32, sm_key(2)), (104, 22, sm_key(2))]
+        );
+        // nothing moved: no instance changes its config
+        assert_eq!(of(&plan, &sm_key(1)).action, Action::Nothing);
+        env.report.results.retain(|w| w.panel != 79);
+        assert_eq!(removed(&env.run()), vec![(104, 22, sm_key(2))]);
+    }
+
+    #[test]
+    fn two_deletions_remove_two_instances_per_panel() {
+        let plan = rm_env(&[(10, "CPU")], COPIES_104, COPIES_79, &ALL_COPIES).run();
+        assert_eq!(
+            removed(&plan),
+            vec![
+                (79, 31, sm_key(1)),
+                (79, 32, sm_key(2)),
+                (104, 21, sm_key(1)),
+                (104, 22, sm_key(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_widgets_the_sync_created_are_removed_the_rest_is_kept() {
+        // 32 is the user's own widget on 79: it stays and is reported
+        let created = [20, 21, 22, 30, 31];
+        let plan = rm_env(PRIMARY_NOW, COPIES_104, COPIES_79, &created).run();
+        assert_eq!(removed(&plan), vec![(104, 22, sm_key(2))]);
+        let kept: Vec<(u32, u32, String)> = plan
+            .kept
+            .iter()
+            .map(|k| (k.panel, k.widget, k.key.clone()))
+            .collect();
+        assert_eq!(kept, vec![(79, 32, sm_key(2))]);
+        // a widget that is created for another key does not count for this one
+        let plan = rm_env(PRIMARY_NOW, COPIES_104, COPIES_79, &[20, 21, 31, 30, 32]).run();
+        assert_eq!(removed(&plan), vec![(79, 32, sm_key(2))]);
+        assert_eq!(plan.kept.len(), 1);
+        // nothing created at all: nothing removed, both reported, and the proof is used up
+        let plan = rm_env(PRIMARY_NOW, COPIES_104, COPIES_79, &[]).run();
+        assert!(plan.removes.is_empty());
+        assert_eq!(plan.kept.len(), 2);
+        assert_eq!(
+            plan.primary_seen.get(&sm_key(1)),
+            Some(&12),
+            "the primary's own view replaces the proof"
+        );
+        assert_eq!(plan.primary_seen.get(&sm_key(2)), None);
+        // the instance that moved up still follows the primary
+        assert_eq!(of(&plan, &sm_key(1)).reason, Reason::Primary);
+    }
+
+    #[test]
+    fn a_deletion_on_a_secondary_panel_removes_nothing_elsewhere() {
+        // 104 lost its RAM (22), the primary still has all three
+        let mut env = rm_env(
+            &[(10, "CPU"), (11, "GPU"), (12, "RAM")],
+            &COPIES_104[..2],
+            COPIES_79,
+            &ALL_COPIES,
+        );
+        missing(&mut env.report, 104, 1, &sm_key(2));
+        let plan = env.run();
+        assert!(plan.removes.is_empty() && plan.kept.is_empty());
+        assert_eq!(
+            add_keys(&plan),
+            vec![(104, sm_key(2))],
+            "the existing re-add is unchanged"
+        );
+        assert_eq!(of(&plan, &sm_key(2)).reason, Reason::InSync);
+    }
+
+    #[test]
+    fn nothing_is_removed_when_the_primary_looks_empty_or_broken() {
+        type Spoil = fn(&mut Env);
+        let broken: [(&str, Spoil); 6] = [
+            // no monitor at all: the same as a panel that has not loaded yet
+            ("zero instances", |e| {
+                e.report
+                    .results
+                    .retain(|w| !(w.panel == 179 && w.widget_type == SM));
+            }),
+            // the task manager is gone too
+            ("no taskbar", |e| {
+                e.report
+                    .results
+                    .retain(|w| !(w.panel == 179 && w.widget_type.ends_with("icontasks")));
+            }),
+            ("widget error", |e| {
+                if let Some(w) = e.report.results.iter_mut().find(|w| w.widget == Some(12)) {
+                    w.status = Status::Error;
+                }
+            }),
+            ("script error", |e| {
+                e.report.errors.push("panel 179 widget 12: boom".into());
+            }),
+            ("no primary", |e| e.report.primary = None),
+            ("no proof", |e| e.seen.clear()),
+        ];
+        for (what, spoil) in broken {
+            let mut env = rm_env(PRIMARY_NOW, COPIES_104, COPIES_79, &ALL_COPIES);
+            spoil(&mut env);
+            let plan = env.run();
+            assert!(plan.removes.is_empty(), "{what}: {:?}", plan.removes);
+            assert!(plan.kept.is_empty(), "{what}");
+            if what != "no proof" {
+                // the proof of the monitors survives a look at a panel that cannot be trusted
+                let kept_proof = plan.primary_seen.get(&sm_key(2)) == Some(&12);
+                assert_eq!(kept_proof, what != "zero instances", "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_panel_with_errors_is_left_alone_while_the_others_follow() {
+        let mut env = rm_env(PRIMARY_NOW, COPIES_104, COPIES_79, &ALL_COPIES);
+        env.report.errors.push("panel 79 widget 31: boom".into());
+        assert_eq!(removed(&env.run()), vec![(104, 22, sm_key(2))]);
+        let mut env = rm_env(PRIMARY_NOW, COPIES_104, COPIES_79, &ALL_COPIES);
+        if let Some(w) = env.report.results.iter_mut().find(|w| w.widget == Some(21)) {
+            w.status = Status::Error;
+        }
+        assert_eq!(removed(&env.run()), vec![(79, 32, sm_key(2))]);
+    }
+
+    #[test]
+    fn a_new_widget_on_the_primary_or_an_id_that_moved_is_no_deletion() {
+        // GPU deleted and another monitor added in the meantime: the counts do not add up
+        let plan = rm_env(
+            &[(10, "CPU"), (12, "RAM"), (13, "NEW")],
+            COPIES_104,
+            COPIES_79,
+            &ALL_COPIES,
+        )
+        .run();
+        assert!(plan.removes.is_empty());
+        assert_eq!(
+            plan.primary_seen.get(&sm_key(2)),
+            Some(&13),
+            "the proof follows the primary again"
+        );
+        // a proof id that is on another panel now is not a deletion either
+        let mut env = rm_env(PRIMARY_NOW, COPIES_104, COPIES_79, &ALL_COPIES);
+        env.seen.insert(sm_key(1), 21);
+        assert!(env.run().removes.is_empty());
+        // a proof with a gap in the ordinals is not trusted
+        let mut env = rm_env(PRIMARY_NOW, COPIES_104, COPIES_79, &ALL_COPIES);
+        env.seen.remove(&sm_key(1));
+        assert!(env.run().removes.is_empty());
+    }
+
+    #[test]
+    fn only_the_whitelisted_types_are_followed() {
+        // the same deletion for the task manager: nothing is removed
+        let mut env = rm_env(PRIMARY_NOW, COPIES_104, COPIES_79, &ALL_COPIES);
+        env.seen.insert("org.kde.plasma.icontasks#1".into(), 999);
+        env.snap.set_entry(
+            "org.kde.plasma.icontasks#1",
+            serde_json::json!({}),
+            vec![999],
+        );
+        let plan = env.run();
+        assert!(
+            plan.removes
+                .iter()
+                .all(|r| split_logical_key(&r.key).0 == SM)
+        );
+    }
+
+    #[test]
+    fn removes_and_adds_never_share_a_cycle() {
+        let with_empty_panel = |env: &mut Env| {
+            for n in 0..3 {
+                missing(&mut env.report, 91, 3, &sm_key(n));
+            }
+            env.report
+                .results
+                .push(result(91, 3, TASKS, Some(tw(91)), Some(&tasks(&BASE_L))));
+        };
+        let mut env = rm_env(
+            &[(10, "CPU"), (11, "GPU"), (12, "RAM")],
+            COPIES_104,
+            COPIES_79,
+            &ALL_COPIES,
+        );
+        with_empty_panel(&mut env);
+        let plan = env.run();
+        assert_eq!(
+            plan.adds.len(),
+            3,
+            "without a deletion the new panel gets its widgets"
+        );
+        let mut env = rm_env(PRIMARY_NOW, COPIES_104, COPIES_79, &ALL_COPIES);
+        with_empty_panel(&mut env);
+        let plan = env.run();
+        assert!(!plan.removes.is_empty());
+        assert!(plan.adds.is_empty(), "{:?}", plan.adds);
+    }
+
+    #[test]
+    fn the_cycle_after_a_verified_removal_is_a_no_op() {
+        // after: 2 monitors everywhere, the snapshot forgot the key #2 and stores RAM as #1
+        let mut r = mon_report(&[
+            (179, 0, PRIMARY_NOW),
+            (104, 1, &[(20, "CPU"), (21, "RAM")]),
+            (79, 2, &[(30, "CPU"), (31, "RAM")]),
+        ]);
+        r.primary = Some(Primary {
+            panel: 179,
+            screen: 0,
+        });
+        let mut env = Env::new(r);
+        for (n, (title, members)) in (0u32..).zip([("CPU", [10, 20, 30]), ("RAM", [12, 21, 31])]) {
+            let value = serde_json::to_value(sm_cfg(title)).expect("serialises");
+            env.snap.set_entry(&sm_key(n), value, members.to_vec());
+            assert!(env.snap.record_created(&sm_key(n), &members[1..]));
+        }
+        env.seen = primary_widgets(&env.report);
+        let plan = env.run();
+        assert!(plan.removes.is_empty() && plan.kept.is_empty() && plan.adds.is_empty());
+        for n in 0..2 {
+            let tp = of(&plan, &sm_key(n));
+            assert_eq!(tp.action, Action::Nothing);
+            assert!(tp.new_snapshot.is_none(), "key {n}");
+        }
+        assert_eq!(plan.primary_seen, env.seen);
+    }
+
+    #[test]
+    fn the_primary_view_lists_readable_widgets_by_key() {
+        let mut env = rm_env(PRIMARY_NOW, COPIES_104, COPIES_79, &ALL_COPIES);
+        assert_eq!(
+            primary_widgets(&env.report),
+            BTreeMap::from([
+                (sm_key(0), 10),
+                (sm_key(1), 12),
+                (TASKS.to_string(), tw(179))
+            ])
+        );
+        env.report.primary = None;
+        assert!(primary_widgets(&env.report).is_empty());
     }
 
     #[test]

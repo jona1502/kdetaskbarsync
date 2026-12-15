@@ -603,4 +603,117 @@ assert.deepStrictEqual(p.layouts[20], [21, 25, 45, 46, 22, 23]);
 assert.deepStrictEqual(p.added, [42, 43, 44, 45, 46], "the existing widget 25 is not an add; the normal run writes it to its instance baseline");
 assert.strictEqual(p.trees[25].groups.Appearance.keys.title, "CPU");
 
+// ---- REMOVE: the copies follow a widget that was deleted on the primary panel ----
+// The state after the add test above: the primary has CPU/GPU/RAM, panels 20 and 30 have copies 42-44 and 45-47. The user deletes the GPU (13) on the
+// primary, so RAM becomes its instance 1; panel 30 also has an own widget (60) behind its copies.
+const addedWorld = s.final;
+const afterDelete = () => {
+    const w = JSON.parse(JSON.stringify(addedWorld));
+    for (const pn of w.panels) for (const wd of pn.widgets) delete wd.index;   // layout = array order
+    w.panels[0].widgets = w.panels[0].widgets.filter(wd => wd.id !== 13);
+    const p30 = w.panels.find(pn => pn.id === 30);
+    p30.widgets.splice(p30.widgets.findIndex(wd => wd.id === 47) + 1, 0, sysmon(60, "OWN"));
+    return w;
+};
+const DR = JSON.parse(JSON.stringify(DA));   // what the planner sends: the keys of the primary as it is now (CPU, RAM), the stale #2 of the snapshot
+DR[SM + "#1"] = DA[SM + "#2"];
+const RM = (list, extra = "") => MODE("sync") + "\n" + NESTED + "\nvar DESIRED = " + JSON.stringify(DR) + ";\nvar REMOVE = " + JSON.stringify(list) + ";\n" + extra;
+const rmReq = [{ panel: 20, widget: 44, key: SM + "#2" }, { panel: 30, widget: 47, key: SM + "#2" }];
+assert.deepStrictEqual(afterDelete().panels[0].widgets.map(x => x.id), [11, 12, 14, 15]);
+
+// the two created RAM copies go, in one call: 3 -> 2 instances on both panels, the own widget stays, the rest of the run never touches the removed ones
+s = run(afterDelete(), RM(rmReq, "var TARGETS = [20, 30];"));
+assert.deepStrictEqual(s.result.errors, []);
+assert.deepStrictEqual(s.removed, [44, 47]);
+assert.deepStrictEqual(s.result.removed, [{ panel: 20, widget: 44, key: SM + "#2" }, { panel: 30, widget: 47, key: SM + "#2" }]);
+assert.deepStrictEqual(s.layouts[20], [21, 22, 42, 43, 23]);
+assert.deepStrictEqual(s.layouts[30], [31, 45, 46, 60, 32], "the own widget 60 is not removed");
+assert.deepStrictEqual(s.layouts[10], [11, 12, 14, 15], "the primary panel is untouched");
+assert.ok(!s.writes.some(x => x.id === 44 || x.id === 47), "nothing is written to a removed widget");
+// the normal part of the same run fixes the remaining copy of the old #1: it now carries RAM's config like the primary's #1
+for (const id of [43, 46]) {
+    assert.strictEqual(s.trees[id].groups.Appearance.keys.title, "RAM", "widget " + id);
+    assert.strictEqual(s.trees[id].groups.Sensors.keys.highPrioritySensorIds, '["RAM/a","RAM/b"]');
+    assert.strictEqual(s.trees[id].groups.Appearance.keys.chartFace, "org.kde.ksysguard.textonly");
+}
+assert.ok(smOf(s.result, 20).every(x => x.widget !== 44), "a removed widget is not in the results");
+// settled = nothing left that can be written; the old GPU copy keeps the keys RAM does not have (no delete API: "unresolved", gotcha 8 in docs/systemmonitor-findings.md)
+// (a sync result lists the differences it found and then fixed: verifiedInSync says they are gone)
+const settled = x => x.status === "in_sync" || (x.status === "differs" && (x.verifiedInSync === true || x.diffKeys.every(k => (x.unresolvedKeys || []).includes(k))));
+assert.deepStrictEqual(smOf(s.result, 20).map(x => [x.widget, x.instance, settled(x) ? "settled" : x.status]), [[42, 0, "settled"], [43, 1, "settled"], [null, 2, "missing"]]);
+assert.strictEqual(smOf(s.result, 20)[1].verifiedInSync, true);
+// the CPU copies were already right: only the old #1 copies were written, only 43 and 46 (and the own widget 60 as the new #2 of panel 30, which is a normal participant)
+assert.deepStrictEqual([...new Set(s.writes.map(x => x.id))].sort((a, b) => a - b), [43, 46, 60]);
+// the following status call (not the same call) sees the final state: consecutive ordinals, everything in sync
+r = run(s.final, MODE("status") + "\n" + NESTED + "\nvar DESIRED = " + JSON.stringify(DR) + ";").result;
+assert.deepStrictEqual(smOf(r, 20).filter(x => x.widget).map(x => [x.widget, x.instance, settled(x)]), [[42, 0, true], [43, 1, true]]);
+assert.deepStrictEqual(smOf(r, 30).filter(x => x.widget).map(x => [x.widget, x.instance]), [[45, 0], [46, 1], [60, 2]]);
+// and the same REMOVE again removes nothing: the widgets are gone
+p = run(s.final, RM(rmReq, "var TARGETS = [20, 30];"));
+assert.deepStrictEqual(p.removed, []);
+assert.deepStrictEqual(p.result.removed.map(x => x.error), ["no such widget on the panel", "no such widget on the panel"]);
+
+// plasmashell still lists the removed widgets for a moment (ghostRemove): they are skipped anyway, nothing is written to them, ordinals stay as they were
+const ghost = afterDelete();
+ghost.panels.find(pn => pn.id === 20).ghostRemove = true;
+p = run(ghost, RM([rmReq[0]], "var TARGETS = [20, 30];"));
+assert.deepStrictEqual(p.removed, [44]);
+assert.ok(!p.writes.some(x => x.id === 44));
+assert.deepStrictEqual(smOf(p.result, 20).filter(x => x.widget).map(x => [x.widget, x.instance, settled(x)]), [[42, 0, true], [43, 1, true]]);
+assert.deepStrictEqual(p.layouts[20], [21, 22, 42, 43, 23]);
+
+// refused, nothing removed: the primary panel (screen 0, also a second panel on it), a panel that is not on a screen, a panel that is not targeted, an unknown
+// panel or widget, a widget of another type than the key says, a type that may not be removed, a wrong ordinal (the own widget 60 is instance 3, not 2), a malformed entry
+const noGo = afterDelete();
+noGo.panels.push({ id: 50, screen: -1, widgets: [sysmon(51, "X")] });
+noGo.panels.push({ id: 70, screen: 0, widgets: [{ id: 71, type: ICON, config: {} }, sysmon(72, "Y")] });
+const refusedRm = [
+    { panel: 10, widget: 12, key: SM + "#0" },
+    { panel: 70, widget: 72, key: SM + "#0" },
+    { panel: 50, widget: 51, key: SM + "#0" },
+    { panel: 99, widget: 1, key: SM + "#0" },
+    { panel: 20, widget: 99, key: SM + "#0" },
+    { panel: 20, widget: 22, key: SM + "#0" },
+    { panel: 20, widget: 22, key: ICON + "#0" },
+    { panel: 30, widget: 60, key: SM + "#2" },
+    { panel: 30, widget: 47, key: SM },
+    { panel: 20, widget: 42, key: SM + "#0" },   // allowed but not targeted (below)
+    { panel: 30, widget: "47", key: SM + "#2" },
+    null];
+p = run(noGo, RM(refusedRm, "var TARGETS = [30, 50, 70];"));
+assert.deepStrictEqual(p.removed, [], "nothing was removed");
+assert.deepStrictEqual(p.result.removed.map(x => x.error), [
+    "panel is on screen 0 (the primary panel is never touched)", "panel is on screen 0 (the primary panel is never touched)", "panel is not on a screen", "no such panel",
+    "panel is not targeted", "panel is not targeted", "type is not allowed to be removed: " + ICON, "instance ordinal mismatch: the widget is instance 3", "key has no instance ordinal",
+    "panel is not targeted", "malformed entry", "malformed entry"]);
+assert.deepStrictEqual(p.layouts[10], [11, 12, 14, 15]);
+// panel 20 targeted: the type, the type whitelist and the unknown widget are refused there too, a valid entry (instance 0, the caller decides what is allowed) runs
+p = run(noGo, RM(refusedRm.filter(x => x && x.panel === 20), "var TARGETS = [20];"));
+assert.deepStrictEqual(p.result.removed.map(x => x.error), ["no such widget on the panel", "widget has another type: " + ICON, "type is not allowed to be removed: " + ICON, undefined]);
+assert.deepStrictEqual(p.removed, [42]);
+
+// a throwing remove() is reported, the widget stays and takes part in the rest of the run; the other entries still run
+const boom = afterDelete();
+boom.panels.find(pn => pn.id === 20).failRemove = "boom";
+p = run(boom, RM(rmReq, "var TARGETS = [20, 30];"));
+assert.deepStrictEqual(p.result.removed.map(x => x.error), ["remove failed: Error: boom", undefined]);
+assert.deepStrictEqual(p.removed, [47]);
+assert.deepStrictEqual(p.layouts[20], [21, 22, 42, 43, 44, 23]);
+assert.ok(smOf(p.result, 20).some(x => x.widget === 44), "the widget that could not be removed is still reported");
+
+// status and fp never remove, with or without REMOVE
+for (const m of ["status", "fp"]) {
+    p = run(afterDelete(), MODE(m) + "\n" + NESTED + "\nvar DESIRED = " + JSON.stringify(DR) + ";\nvar REMOVE = " + JSON.stringify(rmReq) + ";");
+    assert.deepStrictEqual(p.removed, []);
+    assert.strictEqual(p.result.removed, undefined);
+    assert.strictEqual(p.writes.length, 0);
+}
+assert.throws(() => run(afterDelete(), MODE("sync") + "\nvar REMOVE = {};"), /REMOVE must be an array/);
+
+// REMOVE before ADD in one call: a removal does not disturb the ordinal an add continues with (the panel has 2 instances afterwards, the add is #2)
+p = run(afterDelete(), SYNC(addReq([20]).slice(2), "var TARGETS = [20];").replace('var ADD', "var REMOVE = " + JSON.stringify([rmReq[0]]) + ";\nvar ADD"));
+assert.deepStrictEqual(p.removed, [44]);
+assert.deepStrictEqual(p.result.added.map(x => [x.key, x.error]), [[SM + "#2", undefined]]);
+assert.deepStrictEqual(p.layouts[20].length, 6, "one removed, one added");
+
 console.log("mock_selftest: ok");

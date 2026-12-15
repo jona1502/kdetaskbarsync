@@ -8,10 +8,15 @@
 // panel.addWidget(type) creates a widget (new id above all existing ones, index -1 = not in the layout yet; systemmonitor starts with
 // CurrentPreset and Appearance|chartFace = piechart like in Plasma). Setting w.index inserts the widget into its panel's layout at that
 // position (others shift) or moves it there. A panel with "failAdd": "<message>" throws that message from addWidget.
+// w.remove() takes the widget out of its panel: widgets() no longer lists it and the layout closes the gap (the widgets behind it move up).
+// Plasma is lazier (docs/systemmonitor-findings.md: AppletOrder still lists a removed widget for < 1 s): a panel with "ghostRemove": true
+// simulates that, widgets() keeps listing the removed widget (with its old index, nothing shifts) and it is only flagged removed.
+// A panel with "failRemove": "<message>" throws that message from remove().
 // Prints the script's single JSON line; --dump also prints each widget's final config to stderr.
 // SYNC_JS=<file> runs another version of the script (e.g. `git show origin/main:src/sync.js`).
-// Also usable as a module: run(scenario, prelude) -> { result, store, trees, writes, layouts, added }  (see mock_selftest.js);
-// layouts: panel id -> widget ids in layout order, added: ids created by addWidget, final: the end state as a scenario (feed it to run() again).
+// Also usable as a module: run(scenario, prelude) -> { result, store, trees, writes, layouts, added, removed }  (see mock_selftest.js);
+// layouts: panel id -> widget ids in layout order (removed widgets excluded), added: ids created by addWidget, removed: ids removed by
+// w.remove() (in call order), final: the end state as a scenario (feed it to run() again).
 "use strict";
 const fs = require("fs"), path = require("path"), vm = require("vm");
 
@@ -27,8 +32,9 @@ function run(scenario, prelude) {
         return node;
     }
     const added = [];   // ids created by addWidget
-    // `siblings` is the panel's widget array (shared, so setting an index can reorder the layout)
-    function mkWidget(wd, defaultIndex, siblings) {
+    const removed = []; // ids removed by w.remove(), in call order
+    // `siblings` is the panel's widget array (shared, so setting an index can reorder the layout); `pd` is the panel's scenario entry
+    function mkWidget(wd, defaultIndex, siblings, pd) {
         const root = mkNode({ keys: wd.rootKeys, groups: wd.groups });
         root.groups.General = { keys: JSON.parse(JSON.stringify(wd.config || {})), groups: {} };
         store[wd.id] = root.groups.General.keys;
@@ -43,6 +49,15 @@ function run(scenario, prelude) {
                 inLayout.forEach((x, n) => x.setIndex(n));
             },
             setIndex(i) { index = i; },
+            removed: false,
+            remove() {
+                if (pd.failRemove) throw new Error(pd.failRemove);
+                if (w.removed) throw new Error("widget " + wd.id + " is already removed");
+                w.removed = true; removed.push(wd.id);
+                if (pd.ghostRemove) return;   // still listed, nothing shifts
+                siblings.splice(siblings.indexOf(w), 1);
+                siblings.filter(x => x.index >= 0).sort((a, b) => a.index - b.index).forEach((x, n) => x.setIndex(n));   // the gap closes
+            },
             node(create) {   // the node of currentConfigGroup (null if it does not exist and create is false)
                 let n = root;
                 for (const g of w.currentConfigGroup) {
@@ -77,14 +92,14 @@ function run(scenario, prelude) {
     let nextId = 1 + Math.max(0, ...scenario.panels.flatMap(pd => pd.widgets.map(wd => wd.id)));
     const panelObjs = scenario.panels.map(pd => {
         const ws = [];
-        pd.widgets.forEach((wd, i) => ws.push(mkWidget(wd, i, ws)));   // layout position defaults to the position in the scenario
+        pd.widgets.forEach((wd, i) => ws.push(mkWidget(wd, i, ws, pd)));   // layout position defaults to the position in the scenario
         return {
             id: pd.id, screen: pd.screen, widgets: () => ws.slice(),
             addWidget(type) {
                 if (pd.failAdd) throw new Error(pd.failAdd);
                 const wd = { id: nextId++, type, index: -1 };
                 if (type === "org.kde.plasma.systemmonitor") { wd.rootKeys = { CurrentPreset: type }; wd.groups = { Appearance: { keys: { chartFace: "org.kde.ksysguard.piechart" } } }; }
-                const w = mkWidget(wd, -1, ws);
+                const w = mkWidget(wd, -1, ws, pd);
                 ws.push(w); added.push(w.id);
                 return w;
             },
@@ -94,12 +109,12 @@ function run(scenario, prelude) {
     const sandbox = { panels: () => panelObjs, applicationVersion: scenario.version || "mock", print: s => { out = s; } };
     vm.runInNewContext(prelude + "\n" + src, sandbox);
     const layouts = {};
-    for (const p of panelObjs) layouts[p.id] = p.widgets().filter(w => w.index >= 0).sort((a, b) => a.index - b.index).map(w => w.id);
-    const final = { version: scenario.version || "mock", panels: panelObjs.map(p => ({ id: p.id, screen: p.screen, widgets: p.widgets().sort((a, b) => (a.index < 0) - (b.index < 0) || a.index - b.index || a.id - b.id).map(w => {
+    for (const p of panelObjs) layouts[p.id] = p.widgets().filter(w => w.index >= 0 && !w.removed).sort((a, b) => a.index - b.index).map(w => w.id);
+    const final = { version: scenario.version || "mock", panels: panelObjs.map(p => ({ id: p.id, screen: p.screen, widgets: p.widgets().filter(w => !w.removed).sort((a, b) => (a.index < 0) - (b.index < 0) || a.index - b.index || a.id - b.id).map(w => {
         const groups = Object.assign({}, trees[w.id].groups); delete groups.General;
         return JSON.parse(JSON.stringify({ id: w.id, type: w.type, index: w.index, config: store[w.id], rootKeys: trees[w.id].keys, groups }));
     }) })) };
-    return { result: JSON.parse(out), raw: out, store: JSON.parse(JSON.stringify(store)), trees: JSON.parse(JSON.stringify(trees)), writes: JSON.parse(JSON.stringify(writes)), layouts, added, final };   // cloned: arrays written by the script live in another realm
+    return { result: JSON.parse(out), raw: out, store: JSON.parse(JSON.stringify(store)), trees: JSON.parse(JSON.stringify(trees)), writes: JSON.parse(JSON.stringify(writes)), layouts, added, removed, final };   // cloned: arrays written by the script live in another realm
 }
 module.exports = { run };
 

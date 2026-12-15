@@ -139,6 +139,9 @@ pub struct ScriptInput {
     /// `var ADD`: widgets to create before the normal writes (sync mode only). Their config
     /// comes from `desired[key]`, so `desired` must carry every `AddRequest::key`.
     pub add: Option<Vec<AddRequest>>,
+    /// `var REMOVE`: widgets to remove before everything else (sync mode only). The script
+    /// refuses the primary panel and anything that does not match its key.
+    pub remove: Option<Vec<RemoveRequest>>,
 }
 
 /// One widget the script is asked to create (an entry of `var ADD`).
@@ -158,6 +161,17 @@ pub struct AddRequest {
     pub from: u32,
 }
 
+/// One widget the script is asked to remove (an entry of `var REMOVE`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoveRequest {
+    /// The panel the widget is on (never the primary panel).
+    pub panel: u32,
+    pub widget: u32,
+    /// Logical key `type#instance` the widget has on its panel; the script checks type and
+    /// instance ordinal against the widget before it removes anything.
+    pub key: String,
+}
+
 /// Serialises `value` as a JS literal that is safe to embed in a script: valid JSON, with the
 /// characters that JS treats differently from JSON escaped (U+2028/U+2029 are line terminators
 /// before ES2019) and `</` broken up defensively.
@@ -173,7 +187,7 @@ fn js_literal<T: serde::Serialize>(value: &T) -> Result<String, serde_json::Erro
 /// planner and `DESIRED` are keyed by logical key `type#n`, so instances are never equalised.
 const WATCH_NESTED_LINE: &str = "var WATCH_NESTED = true;\n";
 
-/// Builds the full script: the `var MODE` line, the optional `DESIRED`/`EXPECT`/`TARGETS`/`ADD`
+/// Builds the full script: the `var MODE` line, the optional `DESIRED`/`EXPECT`/`TARGETS`/`ADD`/`REMOVE`
 /// lines (one line each), `var WATCH_NESTED = true;`, then `sync.js`.
 fn build_script(mode: Mode, input: &ScriptInput) -> Result<String, serde_json::Error> {
     let mut script = format!("var MODE = \"{}\";\n", mode.as_str());
@@ -188,6 +202,9 @@ fn build_script(mode: Mode, input: &ScriptInput) -> Result<String, serde_json::E
     }
     if let Some(add) = &input.add {
         script.push_str(&format!("var ADD = {};\n", js_literal(add)?));
+    }
+    if let Some(remove) = &input.remove {
+        script.push_str(&format!("var REMOVE = {};\n", js_literal(remove)?));
     }
     script.push_str(WATCH_NESTED_LINE);
     script.push_str(SYNC_JS);
@@ -294,6 +311,23 @@ pub struct Added {
     pub error: Option<String>,
 }
 
+/// Outcome of one `REMOVE` entry (sync mode): `removed` of the [`Report`]. The layout is not
+/// verified by the script (right after `remove()` the panel's order is stale): the caller
+/// looks at a later status.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Removed {
+    pub panel: u32,
+    /// Logical key `type#n` that was requested.
+    pub key: String,
+    /// The widget that was asked for (also when the entry was refused).
+    #[serde(default)]
+    pub widget: Option<u32>,
+    /// Why the entry was refused or what failed; `None` means `remove()` was called.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 /// One entry of an [`FpReport`]: a participant widget and its fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct FpEntry {
@@ -379,6 +413,9 @@ pub struct Report {
     /// Outcome of every `ADD` entry, in request order (sync mode with `ADD` only).
     #[serde(default)]
     pub added: Vec<Added>,
+    /// Outcome of every `REMOVE` entry, in request order (sync mode with `REMOVE` only).
+    #[serde(default)]
+    pub removed: Vec<Removed>,
 }
 
 impl Report {
@@ -1021,6 +1058,7 @@ mod tests {
             expect: Some(BTreeMap::from([(7, "{}".to_string())])),
             targets: Some(vec![104, 79]),
             add: None,
+            remove: None,
         };
         let script = build(Mode::Sync, &input);
         let lines: Vec<&str> = script.lines().take(4).collect();
@@ -1067,6 +1105,61 @@ mod tests {
         let none = build(Mode::Sync, &ScriptInput::default());
         let prelude = &none[..none.len() - SYNC_JS.len()];
         assert!(!prelude.contains("var ADD"), "no ADD line without requests");
+    }
+
+    #[test]
+    fn remove_line_follows_add_and_precedes_the_nested_flag() {
+        let input = ScriptInput {
+            targets: Some(vec![104]),
+            remove: Some(vec![RemoveRequest {
+                panel: 104,
+                widget: 248,
+                key: "org.kde.plasma.systemmonitor#2".into(),
+            }]),
+            ..ScriptInput::default()
+        };
+        let script = build(Mode::Sync, &input);
+        let lines: Vec<&str> = script.lines().take(4).collect();
+        assert_eq!(lines[1], "var TARGETS = [104];");
+        assert_eq!(
+            lines[2],
+            r#"var REMOVE = [{"panel":104,"widget":248,"key":"org.kde.plasma.systemmonitor#2"}];"#
+        );
+        assert_eq!(lines[3], "var WATCH_NESTED = true;");
+        let both = ScriptInput {
+            add: Some(Vec::new()),
+            remove: Some(Vec::new()),
+            ..ScriptInput::default()
+        };
+        let script = build(Mode::Sync, &both);
+        let lines: Vec<&str> = script.lines().take(4).collect();
+        assert_eq!(lines[1], "var ADD = [];");
+        assert_eq!(lines[2], "var REMOVE = [];");
+        let none = build(Mode::Sync, &ScriptInput::default());
+        let prelude = &none[..none.len() - SYNC_JS.len()];
+        assert!(
+            !prelude.contains("var REMOVE"),
+            "no REMOVE line without requests"
+        );
+    }
+
+    #[test]
+    fn removed_results_parse_and_default_to_none() {
+        let json = r#"{"mode":"sync","plasma":"6.8.4","master":null,"results":[],"removed":[
+            {"panel":104,"widget":248,"key":"org.kde.plasma.systemmonitor#2"},
+            {"panel":10,"widget":12,"key":"org.kde.plasma.systemmonitor#0","error":"panel is on screen 0 (the primary panel is never touched)"}]}"#;
+        let r = Report::parse(json).expect("parses");
+        assert_eq!(r.removed.len(), 2);
+        assert_eq!(r.removed[0].widget, Some(248));
+        assert_eq!(r.removed[0].error, None);
+        assert_eq!(r.removed[1].panel, 10);
+        assert!(
+            r.removed[1]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("primary"))
+        );
+        assert!(Report::parse(MINIMAL).expect("parses").removed.is_empty());
     }
 
     #[test]
@@ -1296,6 +1389,7 @@ mod tests {
             expect: Some(BTreeMap::from([(widget_id, "{}".to_string())])),
             targets: Some(vec![target]),
             add: None,
+            remove: None,
         };
         let report = plasma.sync_with(&input).expect("sync with stale expect");
         let result = report

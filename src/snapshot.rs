@@ -240,6 +240,30 @@ impl Snapshot {
         true
     }
 
+    /// Forgets widgets that were removed from Plasma: their ids leave `members` and `created`
+    /// of every key, and a key that has no member left is dropped. Nothing else changes.
+    /// Returns true if anything changed.
+    pub fn forget_widgets(&mut self, ids: &[u32]) -> bool {
+        let mut changed = false;
+        let mut emptied = Vec::new();
+        for (key, entry) in &mut self.keys {
+            let (members, created) = (entry.members.len(), entry.created.len());
+            entry.members.retain(|m| !ids.contains(m));
+            entry.created.retain(|c| !ids.contains(c));
+            if (members, created) != (entry.members.len(), entry.created.len()) {
+                changed = true;
+                entry.updated = now_secs();
+                if entry.members.is_empty() {
+                    emptied.push(key.clone());
+                }
+            }
+        }
+        for key in emptied {
+            self.keys.remove(&key);
+        }
+        changed
+    }
+
     #[cfg(test)]
     pub fn remove_entry(&mut self, key: &str) -> Option<KeyEntry> {
         self.keys.remove(key)
@@ -448,6 +472,50 @@ mod tests {
         s.save_to(&path).unwrap();
         assert_eq!(Snapshot::load_from(&path).0, s);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forgotten_widgets_leave_members_and_created_and_empty_keys_go() {
+        let (a, b, c) = (
+            "org.kde.plasma.systemmonitor#0",
+            "org.kde.plasma.systemmonitor#1",
+            "org.kde.plasma.systemmonitor#2",
+        );
+        let mut s = Snapshot::default();
+        s.set_entry(a, json!({"keys": []}), vec![12]);
+        s.set_entry(b, json!({"keys": []}), vec![13, 60]);
+        s.set_entry(c, json!({"keys": []}), vec![14]);
+        assert!(s.record_created(a, &[42]));
+        assert!(s.record_created(b, &[43, 46]));
+        assert!(s.record_created(c, &[44, 47]));
+        let (canonical, updated) = (
+            s.entry(a).unwrap().canonical.clone(),
+            s.entry(a).unwrap().updated,
+        );
+
+        assert!(s.forget_widgets(&[44, 47, 14, 99]));
+        assert!(s.entry(c).is_none(), "no member left: the key is dropped");
+        // the other keys keep everything but the forgotten ids
+        let kept = s.entry(b).unwrap();
+        assert_eq!(
+            (kept.members.clone(), kept.created.clone()),
+            (vec![13, 43, 46, 60], vec![43, 46])
+        );
+        assert_eq!(s.entry(a).unwrap().members, [12, 42]);
+        assert_eq!(s.entry(a).unwrap().canonical, canonical);
+        assert_eq!(
+            s.entry(a).unwrap().updated,
+            updated,
+            "untouched keys keep their timestamp"
+        );
+        // forgetting what is not there changes nothing
+        let before = s.clone();
+        assert!(!s.forget_widgets(&[44, 99]));
+        assert_eq!(s, before);
+        // an own (not created) widget that is forgotten leaves members only
+        assert!(s.forget_widgets(&[60]));
+        assert_eq!(s.entry(b).unwrap().members, [13, 43, 46]);
+        assert_eq!(s.entry(b).unwrap().created, [43, 46]);
     }
 
     #[test]
