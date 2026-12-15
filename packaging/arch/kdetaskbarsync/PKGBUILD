@@ -1,6 +1,6 @@
 # Maintainer: jona1502
 pkgname=kdetaskbarsync
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
 pkgdesc='Keeps pinned apps, taskbar settings and the system tray in sync across all KDE Plasma panels'
 arch=('x86_64')
