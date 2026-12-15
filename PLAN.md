@@ -189,7 +189,7 @@ Tasks:
 - [x] Planner und Snapshot mit logischem Schlüssel `type#n` (Snapshot v2 mit Migration)
 - [x] Fehlende Widgets anlegen und positionieren (`Plan.adds`, `ADD` in `sync.js`), angelegte Widgets im Snapshot vermerken (`created` je Schlüssel)
 - [ ] Vom Sync angelegte Widgets entfernen, wenn sie auf dem Master gelöscht wurden
-- [ ] UI: zusammengefasste Spalte „Monitor“
+- [x] UI: zusammengefasste Spalte „Monitor“
 - [ ] Doku
 
 ### Phase 7 – Update-Check
