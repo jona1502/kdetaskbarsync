@@ -456,6 +456,10 @@ struct Worker<P, C> {
     /// of the config it was tried for. Such an add is not repeated until that config changes
     /// (or "sync now"), so a creation that fails or never shows up cannot loop.
     add_tried: HashMap<(u32, String), String>,
+    /// What the primary panel looked like at the last completed check (`Plan::primary_seen`):
+    /// the proof that a widget there was deleted. Memory only, so a deletion made while the app
+    /// was not running is never followed.
+    primary_seen: BTreeMap<String, u32>,
     emit: Box<dyn Fn(AppEvent)>,
     timing: Timing,
     /// Index into the backoff table; reset by every successful call.
@@ -497,6 +501,7 @@ where
             sources: HashMap::new(),
             halted: HashSet::new(),
             add_tried: HashMap::new(),
+            primary_seen: BTreeMap::new(),
             emit: Box::new(emit),
             timing,
             attempt: 0,
@@ -766,6 +771,7 @@ where
             now,
             settle: SETTLE,
             force_source: None,
+            primary_seen: &self.primary_seen,
         });
         self.trace.mark("plan");
         if !allow_sync {
