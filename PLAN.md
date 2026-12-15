@@ -1,12 +1,12 @@
 # kdetaskbarsync – Plan
 
-Kleine Tray-App für KDE Plasma 6, die **angepinnte Programme der Taskleiste** und den **System-Tray** vom Hauptmonitor auf alle anderen Panels klont. Geschrieben in Rust, UI mit Slint.
+Kleine Tray-App für KDE Plasma 6, die **angepinnte Programme der Taskleiste**, den **System-Tray** und **Systemmonitor-Widgets** vom Hauptmonitor auf alle anderen Panels klont. Geschrieben in Rust, UI mit Slint.
 
 ## Ziel
 
 - Das Panel auf dem **Hauptmonitor (Screen 0) ist Master** (Hauptmonitor-Modus, bleibt wählbar).
 - Geplant (Phase 4): **Jeder Monitor kann Quelle sein.** Eine Änderung auf irgendeinem Panel wird überall übernommen („letzte Änderung gewinnt“), Umsortieren möglichst in Echtzeit. Design: [docs/multi-source.md](docs/multi-source.md).
-- Alle anderen Panels übernehmen die Einstellungen des Masters: **Taskleiste** (Launcher, Gruppierung, Sortierung …) und **System-Tray** (aktivierte Einträge, sichtbare/ausgeblendete Icons).
+- Alle anderen Panels übernehmen die Einstellungen des Masters: **Taskleiste** (Launcher, Gruppierung, Sortierung …) und **System-Tray** (aktivierte Einträge, sichtbare/ausgeblendete Icons), dazu Systemmonitor-Widgets (Phase 6).
 - Sync nur in eine Richtung. Änderungen auf Nebenmonitoren werden überschrieben.
 - Wechselt der Hauptmonitor, wechselt der Master automatisch mit.
 - So leichtgewichtig wie möglich. Läuft per Autostart im Hintergrund.
@@ -193,7 +193,7 @@ Tasks:
 - [x] Fehlende Widgets anlegen und positionieren (`Plan.adds`, `ADD` in `sync.js`), angelegte Widgets im Snapshot vermerken (`created` je Schlüssel)
 - [x] Vom Sync angelegte Widgets entfernen, wenn sie auf dem Master gelöscht wurden (`REMOVE` in `sync.js`, `Plan.removes`, Wächter siehe Regeln oben)
 - [x] UI: zusammengefasste Spalte „Monitor“
-- [ ] Doku
+- [x] Doku
 
 ### Phase 7 – Update-Check
 Entscheidungen:
