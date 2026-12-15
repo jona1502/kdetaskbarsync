@@ -298,6 +298,7 @@ fn script_input(syncing: &[&TypePlan], adds: &[&Add]) -> ScriptInput {
         desired: Some(desired),
         expect: Some(expect),
         targets: Some(panels.into_iter().collect()),
+        remove: None,
         add: (!adds.is_empty()).then(|| {
             adds.iter()
                 .map(|a| AddRequest {
@@ -1567,6 +1568,7 @@ mod tests {
             skipped: vec![],
             errors: vec![],
             added: vec![],
+            removed: vec![],
         }
     }
 

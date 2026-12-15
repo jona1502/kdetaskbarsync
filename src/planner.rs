@@ -860,6 +860,7 @@ mod tests {
             skipped: vec![],
             errors: vec![],
             added: vec![],
+            removed: vec![],
         }
     }
 
